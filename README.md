@@ -28,10 +28,10 @@ The optimized executable is written to `zig-out/bin/zhyd`.
 `zhyd pka` can use PROPKA 3.5.1 through
 [zpropka](https://github.com/N283T/zpropka), a Zig port that reproduces
 PROPKA's output. zpropka is LGPL-2.1, so it is not part of the default
-(MIT-only) build. Check it out next to this repository and enable it:
+(MIT-only) build. Enable it with `-Dpropka=true`; the Zig build fetches the
+pinned zpropka revision from GitHub (nothing is downloaded otherwise):
 
 ```bash
-git clone https://github.com/N283T/zpropka ../zpropka
 zig build -Dpropka=true -Doptimize=ReleaseFast
 ```
 
