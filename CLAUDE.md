@@ -1,152 +1,48 @@
-# CLAUDE.md — zhyd project instructions
+# zhyd — hydrogen placement and H-orientation optimization for mmCIF/PDB structures (Zig port of [reduce](https://github.com/rlabduke/reduce); cctbx reduce2 and ChimeraX `addh` as oracles)
 
-## What is zhyd?
-
-A Zig implementation of the [reduce](https://github.com/rlabduke/reduce) hydrogen placement tool for macromolecular structures (mmCIF format). Reads mmCIF, adds hydrogen atoms, optimizes orientations via clique-based scoring.
-
-## Build & Test
+## Checks
 
 ```bash
-zig build                           # Debug build
-zig build -Doptimize=ReleaseFast    # Optimized build
-zig build test --summary all        # Run all tests (~490)
+zig build test --summary all        # all unit + integration tests; pass = no failures
+zig build -Doptimize=ReleaseFast    # use for any timing or batch run
+zig build -Dpropka=true             # optional PROPKA 3.5.1 engine (see Invariants)
 ```
 
-## Run
+Usage: `zhyd run|batch|pka ...` (see `README.md`). `--validate` on `run` prints post-placement diagnostics.
+
+H placement vs. oracles (scripts are `uv run --script`; inputs in `examples/data/`, outputs under `examples/result/`):
 
 ```bash
-# Single file
-./zig-out/bin/zhyd run input.cif -o output.cif
-./zig-out/bin/zhyd run input.cif -d components.cif -o output.cif  # with CCD
-./zig-out/bin/zhyd run input.cif -d components.cif --sdf ligand.sdf -o output.cif  # with SDF
-./zig-out/bin/zhyd run input.cif -o output.cif --validate         # with diagnostics
-./zig-out/bin/zhyd run input.cif -o output.cif --ph 7.0           # pKa-driven protonation states
-
-# Batch processing (parallel)
-./zig-out/bin/zhyd batch input_dir/ -o output_dir/
-./zig-out/bin/zhyd batch input_dir/ -d components.cif --jsonl log.jsonl
-./zig-out/bin/zhyd batch input_dir/ -j 4  # limit to 4 threads
-./zig-out/bin/zhyd batch input_dir/ --timing  # per-stage timing to stderr
-
-# pKa reports (single file or directory batch)
-./zig-out/bin/zhyd pka input.cif -o pka.json
-./zig-out/bin/zhyd pka input_dir/ -o pka_dir/ -j 8 --jsonl pka.jsonl
+./scripts/chimerax_addh.py                          # ChimeraX addh reference -> examples/result/chimerax_addh/
+(cd scripts/reduce2 && pixi run python run_reduce2_batch.py)  # reduce2 reference; setup in scripts/reduce2/README.md
+./scripts/compare_h_3way.py [--detail AF-P0A9J6]    # zhyd vs reduce2 vs ChimeraX
+./scripts/compare_h.py zhyd.cif other.cif           # pairwise, equivalent-H aware
 ```
 
-## Project structure
+reduce2 uses different default bond lengths, giving a systematic ~0.12 Å offset: judge agreement by the ≥1.0 Å column (orientation/flip differences), not <0.1 Å.
 
-```
-src/
-  main.zig              CLI entry point (subcommand dispatch: run/batch)
-  run.zig               Single-file processing pipeline
-  batch.zig             Batch processing (parallel, JSONL log)
-  thread_pool.zig       Generic ThreadPool(Context, Result) (atomic chunk counter)
-  timing.zig            Per-stage timing for --timing
-  pka_run.zig           Per-file pKa pipeline (shared by single-file and batch)
-  pka_batch.zig         `pka <dir>` batch mode (parallel, JSONL log)
-  ph_states.zig         pKa prediction → protonation overrides (`run --ph`)
-  root.zig              Library re-exports
-  validate.zig          Post-placement model validation
-  math.zig              Vec3, rotation, dihedral
-  element.zig           AtomType, VDW radii, AtomFlags, mergeFlags
-  gzip.zig              Gzip I/O via Zig std.compress.flate
-  integration_test.zig  End-to-end pipeline integration tests
-  real_file_test.zig    End-to-end tests with real PDB structures
-  cif.zig               CIF module re-exports
-  cif/                  CIF parser (zero-copy tokenizer)
-    char_table.zig      Character classification table
-    parser.zig          CIF document parser
-    tokenizer.zig       Zero-copy CIF tokenizer
-    types.zig           CIF data types (Document, Block, Loop, Pair)
-    value.zig           CIF value helpers (null, float, int parsing)
-  mmcif.zig             _atom_site + _pdbx_poly_seq_scheme + _pdbx_unobs_or_zero_occ_atoms
-  mmcif/
-    conn.zig            _struct_conn and _pdbx_entity_branch_link parsing
-    inline_comp.zig     Inline component dictionary and leaving atom flags
-  ccd.zig               CCD component dictionary (streaming parser)
-  ccd_binary.zig        Binary format for fast CCD load/save
-  sdf.zig               SDF/MOL V2000 parser (non-CCD ligand topology)
-  pdb.zig               PDB format parser (ATOM/HETATM records)
-  model.zig             Model module re-exports
-  model/                Atom, Residue, Chain, Bond, CellList
-    atom.zig            Atom struct and helpers
-    bond.zig            Bond struct
-    chain.zig           Chain struct
-    fixed_string.zig    Fixed-capacity space-padded PDB-style identifiers
-    model.zig           Aggregate model container
-    neighbor.zig        Spatial cell list for neighbor lookups
-    residue.zig         Residue struct
-  place.zig             Place module re-exports
-  place/                Hydrogen placement
-    placer.zig          Main placement logic (conformer-aware, altloc)
-    placer_test.zig     Placement pipeline integration tests
-    standard.zig        20 AA placement plans + MoverHint
-    ccd_derive.zig      CCD-derived placement plan generation
-    distance_derive.zig Distance-based bond inference fallback
-    nucleotide.zig      DNA/RNA nucleotide placement plans
-    modified.zig        Modified amino acid placement plans (MSE, SEP, etc.)
-    topology.zig        Bond topology tables for 20 AAs
-    chemistry.zig       Residue/atom-specific chemical annotations
-    geometry.zig        Hydrogen placement geometry functions (Types 1-6)
-    execute.zig         Plan execution and geometry dispatch
-    lookup.zig          Atom lookup utilities for placement
-    bond_policy.zig     Bond length policies (X-ray vs neutron)
-    protonation.zig     Protonation state overrides
-    terminal.zig        N-terminal and 3'-terminal H placement
-    water.zig           Water hydrogen placement
-  optimize/             Optimization engine
-    optimize.zig        Optimize module re-exports
-    optimizer.zig       Clique-based search (tabulated brute force / elimination) + fine angular search
-    elimination.zig     Exact max-sum variable elimination for cliques beyond brute force
-    scoring.zig         Mover scoring: CellList + SoA layout + mover neighbor lists
-    scorer.zig          reduce-style dot scoring; pairDotScore integrates it per atom pair
-    exclusion.zig       Atoms within 3 bonds of a mover atom (distance-inferred), not scored
-    mover.zig           Mover struct, Orientation, isAbsentH
-    rotator.zig         OH/SH, NH3+, NH2 rotators + fine orientations (methyls stay staggered)
-    flipper.zig         Asn/Gln amide flip, His ring flip (HID/HIE or HIP), carboxyl proton flip
-    mover_gen.zig       Mover generation from placed atoms (standard + CCD)
-    fix.zig             Mover state override from fix file
-    clique.zig          Exact interaction graph (any orientation within scoring range) + components
-    dot_sphere.zig      Concentric ring dot generation
-  writer.zig            Writer module re-exports
-  writer/               mmCIF + PDB + JSON output
-    mmcif_writer.zig    mmCIF format output
-    pdb_writer.zig      PDB format output
-    json_writer.zig     JSON optimization log output
-    format.zig          Value formatting and fixed-point float helpers
-  test_data/            Test CIF/PDB fixtures
-examples/
-  data/                 Input structures (AF models, fold_test2)
-  result/               zhyd output
-```
+pKa (`zhyd pka`, `run --ph`): PROPKA oracle, engine parity (`compare_engines.py`, exit 1 = parity gate failed), PKAD-R evaluation, the external set and calibration are all in `scripts/pka/README.md`; the literature set is in `scripts/pka/eval/`.
 
-## Key conventions
+## Reference & data
 
-- **Atom names**: PDB 4-char space-padded (`[4]u8`). Use `nameSlice()` for trimmed view.
-- **Altloc**: `' '` = blank/shared. Conformer-aware: `findAtomPos(mdl, res, name, target_altloc)`.
-- **MoverHint**: Stored on Atom from PlacementPlan. Drives mover generation.
-- **ParentMeta**: Inherits altloc/occupancy/b_factor from parent heavy atom to placed H.
-- **Bond topology**: `topology.zig` for standard AAs, CCD for non-standard, SDF or distance-based inference as fallback.
-- **Chemistry**: `chemistry.zig` for donor/acceptor/aromatic/charge annotations (20 AAs + 8 standard nucleotides). Other atoms get element defaults; CCD-described residues add charged acid O and lone-pair N acceptors (`ccd_derive.heavyAtomFlags`). Carboxylic/sulfonic acid H from the CCD is not placed (deprotonated).
-- **Terminal detection**: chain boundary + `is_chain_break_before` from `_pdbx_poly_seq_scheme`.
-- **Sentinel**: `ABSENT_H_POS = (1000,1000,1000)` for flipper absent H. Use `isAbsentH()`.
+- PKAD-R, PKAD-3, KaML-ESM sets: download yourself; never commit them (licensing). Only the literature CSV and fitted params (`scripts/pka/params/`) are in the repo.
+- The external pKa set is a final check: every look makes it less independent, so use it sparingly. SNase and external rows are reported only as `stress:*`.
+- pKa specs: `docs/specs/zhyd-protonation-pka.md`, `docs/specs/zhyd-pka-empirical-engine.md`.
 
-## Testing
+## Invariants
 
-- `zig build test` runs all tests (~490)
-- Test fixtures in `src/test_data/`: tiny.cif, tiny.pdb, multi_chain.cif, multi_chain.pdb, multi_model.cif, multi_model_null.cif, multi_model_with_h.cif, ala_with_h.cif, ala_altloc.cif, ala_stretched.cif, ala_cterm.cif, gap_chain.cif, ins_code.cif, asn.cif, his.cif, hetatm.pdb, disulfide.cif, disulfide_with_hbond.cif, branch_link.cif, entity_type.cif, inline_comp.cif, leaving_atom.cif, nterm_disorder.cif, unknown_ligand.cif
-- Real-world test data in `examples/data/` (AF models, fold_test2 with DNA/RNA/glycan)
+- Default build is MIT-only. zpropka (LGPL-2.1) is a lazy dependency fetched by URL+hash in `build.zig.zon` only with `-Dpropka=true`; never import it, PROPKA source or PROPKA parameters into the default build. The pKa harness talks to PROPKA only as a subprocess.
+- `zhyd pka <dir>` reports are byte-identical to running each file alone with the same options.
+- Carboxylic/sulfonic acid H from the CCD is not placed (deprotonated).
+- Bond topology precedence: `place/topology.zig` for the 20 AAs, then CCD, then SDF, then distance-based inference.
+- Chemistry flags: `place/chemistry.zig` for the 20 AAs + 8 standard nucleotides; other atoms get element defaults, and CCD-described residues add charged acid O and lone-pair N acceptors (`ccd_derive.heavyAtomFlags`).
+- Terminal detection: chain boundary + `is_chain_break_before` from `_pdbx_poly_seq_scheme`.
 
-## Performance
+## Gotchas
 
-- ReleaseFast build for benchmarks
-- CellList spatial index + precomputed mover neighbor lists + SoA layout for scoring
-- SIMD Vec3 + fast exp approximation
-- Singleton and fine-search optimization run sequentially (optimizer-internal parallelism is a TODO since the Zig 0.16 migration)
-- ~0.03s for 309-residue, ~1.0s for 2339-residue (Apple Silicon)
-- Batch: 4370 E. coli structures in 72s (file-level parallelism)
-
-## Open areas
-
-- Distance-based bond inference cannot detect aromatic rings; bond order promotion uses valence heuristics only
-- State-dependent chemistry updates for flip movers are per-orientation flags only
+- Atom names are PDB 4-char space-padded `[4]u8`; compare via `nameSlice()`.
+- Altloc `' '` means blank/shared. Placement is conformer-aware: `findAtomPos(mdl, res, name, target_altloc)`.
+- `MoverHint` is stored on the Atom from the PlacementPlan and drives mover generation; `ParentMeta` copies altloc/occupancy/b_factor from the parent heavy atom to the placed H.
+- Flippers mark an absent H with the sentinel `ABSENT_H_POS = (1000,1000,1000)`; test with `isAbsentH()`, never treat it as a coordinate.
+- The optimizer runs singleton and fine search sequentially; `n_threads` is reserved and internal parallelism is a TODO (`optimize/optimizer.zig`). Batch parallelism is per file. `--engine propka` always runs on one thread.
+- Known limits: distance-based bond inference cannot detect aromatic rings (bond order promotion uses valence heuristics only); state-dependent chemistry for flip movers is per-orientation flags only.
