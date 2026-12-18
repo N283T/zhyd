@@ -7,6 +7,12 @@
     .dependencies = .{
         // Optional PROPKA engine (LGPL-2.1). Only fetched with -Dpropka=true;
         // the default build stays MIT-only.
-        .zpropka = .{ .path = "../zpropka", .lazy = true },
+        // Pinned to a zpropka commit until it has release tags; pin a tag for
+        // zhyd releases once one exists.
+        .zpropka = .{
+            .url = "git+https://github.com/N283T/zpropka.git#e3915646f0bc097d197a3c21358bcf4a02738a51",
+            .hash = "zpropka-0.0.1-otrhZy6bAwD4bQuoXo0DM-_j-P4RhLIpCqHSzmtwoc_j",
+            .lazy = true,
+        },
     },
 }

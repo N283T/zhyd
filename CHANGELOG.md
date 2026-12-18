@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The optional PROPKA engine (`-Dpropka=true`) now fetches zpropka from
+  GitHub by URL and hash (pinned commit) instead of a local `../zpropka`
+  checkout, so anyone can build it. The default build still fetches nothing.
+
 ## [0.5.0] - 2026-11-26
 
 ### Added
