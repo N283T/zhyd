@@ -80,6 +80,7 @@ pub const Model = struct {
         }
 
         self.atoms.items.len = write;
+        self.original_atom_count = write;
 
         // Bonds reference atom indices — remove bonds involving removed atoms.
         // Since we compacted, we need to rebuild bond indices. For simplicity,

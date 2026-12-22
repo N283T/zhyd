@@ -279,9 +279,9 @@ pub fn createHisFlipper(
         allocated += 1;
     }
 
-    // atom_indices: [ND1, CD2, CE1, NE2, HD1_or_placeholder, HE2_or_placeholder]
-    const actual_hd1_idx = hd1_idx orelse nd1_idx;
-    const actual_he2_idx = he2_idx orelse nd1_idx;
+    // atom_indices: [ND1, CD2, CE1, NE2, HD1_or_ABSENT, HE2_or_ABSENT]
+    const actual_hd1_idx = hd1_idx orelse Mover.ABSENT_IDX;
+    const actual_he2_idx = he2_idx orelse Mover.ABSENT_IDX;
 
     const atom_indices = try allocator.alloc(u32, 6);
     errdefer allocator.free(atom_indices);

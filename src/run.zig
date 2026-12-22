@@ -70,10 +70,10 @@ pub const ModelFilter = zhyd.mmcif.ModelFilter;
 
 /// Detect input format from file extension.
 pub fn detectFormat(path: []const u8) InputFormat {
-    if (std.mem.endsWith(u8, path, ".pdb") or
-        std.mem.endsWith(u8, path, ".pdb.gz") or
-        std.mem.endsWith(u8, path, ".ent") or
-        std.mem.endsWith(u8, path, ".ent.gz"))
+    if (std.ascii.endsWithIgnoreCase(path, ".pdb") or
+        std.ascii.endsWithIgnoreCase(path, ".pdb.gz") or
+        std.ascii.endsWithIgnoreCase(path, ".ent") or
+        std.ascii.endsWithIgnoreCase(path, ".ent.gz"))
     {
         return .pdb;
     }
@@ -82,7 +82,7 @@ pub fn detectFormat(path: []const u8) InputFormat {
 
 pub fn readFile(allocator: Allocator, path: []const u8) ![]const u8 {
     const io = defaultIo();
-    if (std.mem.endsWith(u8, path, ".gz")) {
+    if (std.ascii.endsWithIgnoreCase(path, ".gz")) {
         return zhyd.gzip.readGzip(allocator, path);
     }
     return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024 * 1024));
@@ -716,8 +716,8 @@ test "detectFormat defaults to mmcif for unknown/ambiguous extensions" {
     try std.testing.expectEqual(InputFormat.mmcif, detectFormat("noextension"));
     // .mmcif extension
     try std.testing.expectEqual(InputFormat.mmcif, detectFormat("data.mmcif"));
-    // Uppercase: detectFormat is case-sensitive per std.mem.endsWith, so ".PDB" is mmcif
-    try std.testing.expectEqual(InputFormat.mmcif, detectFormat("input.PDB"));
+    // Uppercase: detectFormat is case-insensitive
+    try std.testing.expectEqual(InputFormat.pdb, detectFormat("input.PDB"));
     // Partial match: "something.pdb.bak" is not a PDB extension
     try std.testing.expectEqual(InputFormat.mmcif, detectFormat("input.pdb.bak"));
 }

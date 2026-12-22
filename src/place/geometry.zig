@@ -23,13 +23,19 @@ pub fn placeH2XR2(center: Vec3(f64), n1: Vec3(f64), n2: Vec3(f64), bond_len: f64
     return placeH3XR(center, n1, n2, bond_len, angle_deg, dihedral_deg);
 }
 
+fn anyPerpUnit(v: Vec3(f64)) Vec3(f64) {
+    const ref: Vec3(f64) = if (@abs(v.x) < 0.8) .{ .x = 1.0, .y = 0.0, .z = 0.0 } else .{ .x = 0.0, .y = 1.0, .z = 0.0 };
+    return v.cross(ref).normalize();
+}
+
 /// Type 3 (H3XR): Dihedral-controlled placement.
 /// a1=center atom, a2=bonded atom, a3=reference for dihedral.
 /// theta_deg=bond angle, phi_deg=dihedral angle.
 pub fn placeH3XR(a1: Vec3(f64), a2: Vec3(f64), a3: Vec3(f64), bond_len: f64, theta_deg: f64, phi_deg: f64) Vec3(f64) {
     const v21 = a1.sub(a2).normalize();
     const v23 = a3.sub(a2).normalize();
-    const norm = v21.cross(v23).scaleTo(bond_len);
+    const raw_norm = v21.cross(v23);
+    const norm = (if (raw_norm.length() < 1e-6) anyPerpUnit(v21) else raw_norm).scaleTo(bond_len);
     const pos4 = math_mod.rotateAroundAxis(f64, a1.add(norm), a2, a1.sub(a2), phi_deg - 90.0);
     const v14 = pos4.sub(a1).normalize();
     const v12 = a2.sub(a1).normalize();
@@ -45,7 +51,8 @@ pub fn placeHXR2Planar(center: Vec3(f64), n1: Vec3(f64), n2: Vec3(f64), bond_len
     const v2 = n2.sub(center).normalize();
     const t = 0.5 + fudge;
     const interp = v1.scale(1.0 - t).add(v2.scale(t));
-    return center.add(interp.scaleTo(-bond_len));
+    const dir = (if (interp.length() < 1e-6) anyPerpUnit(v1) else interp).scaleTo(-bond_len);
+    return center.add(dir);
 }
 
 /// Type 5 (HXR2): Fractional angle distribution.

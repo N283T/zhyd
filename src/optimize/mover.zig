@@ -58,18 +58,25 @@ pub const Mover = struct {
         self.allocator.free(self.atom_indices);
     }
 
-    /// Sentinel position used by flipper for absent H atoms.
-    pub const ABSENT_H_POS = Vec3(f32){ .x = 1000.0, .y = 1000.0, .z = 1000.0 };
+    /// Sentinel position used by flipper for absent H atoms (far beyond any real cryo-EM/MD box).
+    pub const ABSENT_H_POS = Vec3(f32){ .x = 1.0e9, .y = 1.0e9, .z = 1.0e9 };
+
+    /// Sentinel atom index meaning "no atom present in this slot" (skipped by `applyOrientation`).
+    pub const ABSENT_IDX: u32 = std.math.maxInt(u32);
 
     /// Apply the given orientation: update atom positions and optionally flags.
     pub fn applyOrientation(self: *const Mover, atoms: []Atom, idx: u16) void {
         const orient = self.orientations[idx];
         for (self.atom_indices, 0..) |ai, i| {
+            if (ai == ABSENT_IDX) continue;
             atoms[ai].pos = orient.positions[i];
         }
         if (orient.flags) |flags| {
             for (self.atom_indices, 0..) |ai, i| {
-                atoms[ai].flags = flags[i];
+                if (ai == ABSENT_IDX) continue;
+                var f = flags[i];
+                if (atoms[ai].flags.bonded_inter_residue) f.bonded_inter_residue = true;
+                atoms[ai].flags = f;
             }
         }
     }
@@ -103,7 +110,7 @@ pub fn isAbsentH(atom: Atom) bool {
 /// different movers share this position, so scoring and the interaction graph
 /// must skip them or they bump into each other.
 pub fn isAbsentPos(pos: Vec3(f32)) bool {
-    return pos.x > 999.0 and pos.y > 999.0 and pos.z > 999.0;
+    return pos.x > 1.0e8 and pos.y > 1.0e8 and pos.z > 1.0e8;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

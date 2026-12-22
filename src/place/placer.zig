@@ -123,6 +123,14 @@ pub fn addHydrogensWithConfig(
 ) !PlacementResult {
     var result = PlacementResult{};
 
+    // Propagate inter-residue bond flags from `mdl.bonds` onto endpoints so
+    // disulfide SG / covalent / metal-coordinated atoms never get spurious H.
+    for (mdl.bonds.items) |bond| {
+        if (bond.source != .struct_conn and bond.source != .branch_link) continue;
+        if (bond.atom_1 < mdl.atoms.items.len) mdl.atoms.items[bond.atom_1].flags.bonded_inter_residue = true;
+        if (bond.atom_2 < mdl.atoms.items.len) mdl.atoms.items[bond.atom_2].flags.bonded_inter_residue = true;
+    }
+
     // Build a CellList over all non-hydrogen atoms so that water neighbor
     // queries (max radius 4.0 Å) can run in O(1) instead of O(N).
     // We collect positions and a mapping from CellList index → atom index.
@@ -172,23 +180,25 @@ pub fn addHydrogensWithConfig(
         const comp_id = res.compIdSlice();
         const protonation_state = if (config.protonation) |overrides| overrides.find(mdl, res_idx) else null;
 
-        if (config.water.enabled and water_mod.isWaterResidue(res, comp_id)) {
-            const altlocs = collectAltlocs(mdl, res);
-            const wr = try water_mod.placeWaterHydrogens(
-                mdl,
-                res,
-                @intCast(res_idx),
-                config.water,
-                config.bond_policy.mode,
-                water_cell_ctx,
-                altlocs.count,
-                &altlocs.locs,
-            );
-            result.n_placed += wr.n_placed;
-            result.n_skipped_existing += wr.n_skipped_existing;
-            result.n_skipped_inter_residue += wr.n_skipped_inter_residue;
-            result.n_skipped_missing_ref += wr.n_skipped_missing_ref;
-            result.n_skipped_quality_filter += wr.n_skipped_quality_filter;
+        if (water_mod.isWaterResidue(res, comp_id)) {
+            if (config.water.enabled) {
+                const altlocs = collectAltlocs(mdl, res);
+                const wr = try water_mod.placeWaterHydrogens(
+                    mdl,
+                    res,
+                    @intCast(res_idx),
+                    config.water,
+                    config.bond_policy.mode,
+                    water_cell_ctx,
+                    altlocs.count,
+                    &altlocs.locs,
+                );
+                result.n_placed += wr.n_placed;
+                result.n_skipped_existing += wr.n_skipped_existing;
+                result.n_skipped_inter_residue += wr.n_skipped_inter_residue;
+                result.n_skipped_missing_ref += wr.n_skipped_missing_ref;
+                result.n_skipped_quality_filter += wr.n_skipped_quality_filter;
+            }
             result.n_residues += 1;
             continue;
         }
@@ -207,8 +217,9 @@ pub fn addHydrogensWithConfig(
         const is_nterm_for_bonding = is_real_nterm or is_break_nterm;
         const treat_as_nterm = is_real_nterm or
             (is_break_nterm and config.nterm_mode.treatsBreakAsNterm());
-        const is_cterm = (res_idx == chain.residue_end - 1) or
-            (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before);
+        const is_cterm = (chain.residue_end > chain.residue_start and res_idx == chain.residue_end - 1) or
+            (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before) or
+            (res.entity_type == .polymer and res_idx + 1 < chain.residue_end and mdl.residues.items[res_idx + 1].entity_type != .polymer);
 
         if (standard.getPlans(comp_id) orelse
             nucleotide.getPlans(comp_id) orelse
@@ -264,6 +275,14 @@ pub fn addHydrogensWithConfig(
                     result.n_placed += nterm.placed;
                     result.n_skipped_existing += nterm.skipped;
                     result.n_skipped_missing_ref += nterm.missing_ref;
+                }
+
+                // 5' terminal nucleotide without phosphate P: place HO5'.
+                if (is_nterm_for_bonding and nucleotide.getPlans(comp_id) != null and !terminal.hasPhosphorusAtom(mdl, res)) {
+                    const oh5 = try terminal.place5primeOH(mdl, res, @intCast(res_idx), alt, config.bond_policy.mode);
+                    result.n_placed += oh5.placed;
+                    result.n_skipped_existing += oh5.skipped;
+                    result.n_skipped_missing_ref += oh5.missing_ref;
                 }
 
                 // 3' terminal nucleotide: place HO3' (leaving atom, absent mid-chain).
@@ -406,8 +425,9 @@ pub fn applyChemistryWithConfig(mdl: *Model, config: PlacementConfig) void {
         const is_pro = std.mem.eql(u8, comp_id, "PRO");
         const is_positive_nterm = treat_as_nterm and
             config.nterm_mode.placesPositiveCharge(is_pro);
-        const is_cterm = (res_idx == chain.residue_end - 1) or
-            (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before);
+        const is_cterm = (chain.residue_end > chain.residue_start and res_idx == chain.residue_end - 1) or
+            (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before) or
+            (res.entity_type == .polymer and res_idx + 1 < chain.residue_end and mdl.residues.items[res_idx + 1].entity_type != .polymer);
 
         const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
         for (atoms) |*atom| {
