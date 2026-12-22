@@ -102,11 +102,15 @@ pub fn existsInResidue(mdl: *const Model, res: Residue, name: [4]u8, altloc: u8)
     return false;
 }
 
+fn neighborCutoff(a: Atom, b: Atom) f32 {
+    const r = (a.element_type.info().covalent_radius + b.element_type.info().covalent_radius) * 1.3;
+    return @min(2.5, @max(1.9, r));
+}
+
 /// Find a heavy-atom neighbor of `center_name` that is NOT `exclude_name`.
-/// Uses distance-based bonding (within 1.9 A of center).
+/// Uses covalent-radius-aware distance bonding (min 1.9 Å, max 2.5 Å).
 pub fn findOtherNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, exclude_name: [4]u8, target_altloc: u8) ?Vec3f32 {
-    const center_pos = findAtomPos(mdl, res, center_name, target_altloc) orelse return null;
-    const bond_cutoff: f32 = 1.9;
+    const center = findAtom(mdl, res, center_name, target_altloc) orelse return null;
 
     const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
     for (atoms) |a| {
@@ -115,7 +119,7 @@ pub fn findOtherNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, ex
         const aname = a.nameSlice();
         if (nameMatch(center_name, aname)) continue;
         if (nameMatch(exclude_name, aname)) continue;
-        if (a.pos.distance(center_pos) < bond_cutoff) {
+        if (a.pos.distance(center.pos) < neighborCutoff(center, a)) {
             return a.pos;
         }
     }
@@ -125,8 +129,7 @@ pub fn findOtherNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, ex
 /// Find the 3rd heavy-atom neighbor of center (for HXR3 placement).
 /// Excludes the two already-known neighbors.
 pub fn findThirdNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, n1_name: [4]u8, n2_name: [4]u8, target_altloc: u8) ?Vec3f32 {
-    const center_pos = findAtomPos(mdl, res, center_name, target_altloc) orelse return null;
-    const bond_cutoff: f32 = 1.9;
+    const center = findAtom(mdl, res, center_name, target_altloc) orelse return null;
 
     const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
     for (atoms) |a| {
@@ -136,7 +139,7 @@ pub fn findThirdNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, n1
         if (nameMatch(center_name, aname)) continue;
         if (nameMatch(n1_name, aname)) continue;
         if (nameMatch(n2_name, aname)) continue;
-        if (a.pos.distance(center_pos) < bond_cutoff) {
+        if (a.pos.distance(center.pos) < neighborCutoff(center, a)) {
             return a.pos;
         }
     }
@@ -145,10 +148,9 @@ pub fn findThirdNeighbor(mdl: *const Model, res: Residue, center_name: [4]u8, n1
 
 /// Find an atom that is bonded to BOTH named atoms (the atom "between" them).
 /// Used for planar placement where the center atom is implicit.
-pub fn findAtomBetween(mdl: *const Model, res: Residue, name1: [4]u8, name2: [4]u8, target_altloc: u8) ?Vec3f32 {
-    const pos1 = findAtomPos(mdl, res, name1, target_altloc) orelse return null;
-    const pos2 = findAtomPos(mdl, res, name2, target_altloc) orelse return null;
-    const bond_cutoff: f32 = 1.9;
+pub fn findAtomBetweenAtom(mdl: *const Model, res: Residue, name1: [4]u8, name2: [4]u8, target_altloc: u8) ?Atom {
+    const a1 = findAtom(mdl, res, name1, target_altloc) orelse return null;
+    const a2 = findAtom(mdl, res, name2, target_altloc) orelse return null;
 
     const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
     for (atoms) |a| {
@@ -157,11 +159,16 @@ pub fn findAtomBetween(mdl: *const Model, res: Residue, name1: [4]u8, name2: [4]
         const aname = a.nameSlice();
         if (nameMatch(name1, aname)) continue;
         if (nameMatch(name2, aname)) continue;
-        if (a.pos.distance(pos1) < bond_cutoff and a.pos.distance(pos2) < bond_cutoff) {
-            return a.pos;
+        if (a.pos.distance(a1.pos) < neighborCutoff(a, a1) and a.pos.distance(a2.pos) < neighborCutoff(a, a2)) {
+            return a;
         }
     }
     return null;
+}
+
+pub fn findAtomBetween(mdl: *const Model, res: Residue, name1: [4]u8, name2: [4]u8, target_altloc: u8) ?Vec3f32 {
+    const a = findAtomBetweenAtom(mdl, res, name1, name2, target_altloc) orelse return null;
+    return a.pos;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,14 +220,14 @@ pub fn findThirdBondedNeighbor(
 }
 
 /// Find an atom bonded to BOTH `name1` and `name2` using topology.
-pub fn findBondedAtomBetween(
+pub fn findBondedAtomBetweenAtom(
     mdl: *const Model,
     res: Residue,
     bonds: []const topology.BondEntry,
     name1: [4]u8,
     name2: [4]u8,
     target_altloc: u8,
-) ?Vec3f32 {
+) ?Atom {
     // Collect atoms bonded to name1 (max 8 — no standard AA atom has more)
     var bonded_to_1: [8][4]u8 = undefined;
     var count_1: usize = 0;
@@ -237,11 +244,23 @@ pub fn findBondedAtomBetween(
         const partner = bondPartner(bond, name2) orelse continue;
         for (bonded_to_1[0..count_1]) |candidate| {
             if (std.mem.eql(u8, &partner, &candidate)) {
-                if (findAtomPos(mdl, res, partner, target_altloc)) |pos| return pos;
+                if (findAtom(mdl, res, partner, target_altloc)) |atom| return atom;
             }
         }
     }
     return null;
+}
+
+pub fn findBondedAtomBetween(
+    mdl: *const Model,
+    res: Residue,
+    bonds: []const topology.BondEntry,
+    name1: [4]u8,
+    name2: [4]u8,
+    target_altloc: u8,
+) ?Vec3f32 {
+    const a = findBondedAtomBetweenAtom(mdl, res, bonds, name1, name2, target_altloc) orelse return null;
+    return a.pos;
 }
 
 /// Metadata inherited from the parent heavy atom.

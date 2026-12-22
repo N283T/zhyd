@@ -182,9 +182,160 @@ fn inferElementFromName(raw_name: []const u8) element.AtomType {
 // Core parser state
 // ---------------------------------------------------------------------------
 
+const PendingLink = struct {
+    chain1: u8,
+    seq1: i32,
+    icode1: u8,
+    comp1: [5]u8 = .{ ' ', ' ', ' ', ' ', ' ' },
+    comp1_len: usize = 0,
+    name1: [4]u8 = .{ ' ', ' ', ' ', ' ' },
+    name1_len: usize = 0,
+    alt1: u8 = ' ',
+
+    chain2: u8,
+    seq2: i32,
+    icode2: u8,
+    comp2: [5]u8 = .{ ' ', ' ', ' ', ' ', ' ' },
+    comp2_len: usize = 0,
+    name2: [4]u8 = .{ ' ', ' ', ' ', ' ' },
+    name2_len: usize = 0,
+    alt2: u8 = ' ',
+};
+
+fn parseSsbondLine(line: []const u8) ?PendingLink {
+    if (line.len < 35) return null;
+    const chain1 = if (line.len > 15) line[15] else ' ';
+    const seq1 = parseInt(i32, safeSlice(line, 17, 21));
+    const icode1: u8 = if (line.len > 21 and line[21] != ' ') line[21] else ' ';
+    const chain2 = if (line.len > 29) line[29] else ' ';
+    const seq2 = parseInt(i32, safeSlice(line, 31, 35));
+    const icode2: u8 = if (line.len > 35 and line[35] != ' ') line[35] else ' ';
+
+    var link = PendingLink{
+        .chain1 = chain1,
+        .seq1 = seq1,
+        .icode1 = icode1,
+        .chain2 = chain2,
+        .seq2 = seq2,
+        .icode2 = icode2,
+    };
+    const sg = "SG";
+    @memcpy(link.name1[0..2], sg);
+    link.name1_len = 2;
+    @memcpy(link.name2[0..2], sg);
+    link.name2_len = 2;
+    return link;
+}
+
+fn parseLinkLine(line: []const u8) ?PendingLink {
+    if (line.len < 56) return null;
+    const name1 = std.mem.trim(u8, safeSlice(line, 12, 16), " ");
+    const name2 = std.mem.trim(u8, safeSlice(line, 42, 46), " ");
+    if (name1.len == 0 or name2.len == 0) return null;
+    const alt1: u8 = if (line.len > 16) line[16] else ' ';
+    const alt2: u8 = if (line.len > 46) line[46] else ' ';
+    const comp1 = std.mem.trim(u8, safeSlice(line, 17, 20), " ");
+    const comp2 = std.mem.trim(u8, safeSlice(line, 47, 50), " ");
+    const chain1: u8 = if (line.len > 21) line[21] else ' ';
+    const chain2: u8 = if (line.len > 51) line[51] else ' ';
+    const seq1 = parseInt(i32, safeSlice(line, 22, 26));
+    const seq2 = parseInt(i32, safeSlice(line, 52, 56));
+    const icode1: u8 = if (line.len > 26 and line[26] != ' ') line[26] else ' ';
+    const icode2: u8 = if (line.len > 56 and line[56] != ' ') line[56] else ' ';
+
+    var link = PendingLink{
+        .chain1 = chain1,
+        .seq1 = seq1,
+        .icode1 = icode1,
+        .chain2 = chain2,
+        .seq2 = seq2,
+        .icode2 = icode2,
+        .alt1 = alt1,
+        .alt2 = alt2,
+    };
+    const n1 = @min(name1.len, 4);
+    @memcpy(link.name1[0..n1], name1[0..n1]);
+    link.name1_len = n1;
+    const n2 = @min(name2.len, 4);
+    @memcpy(link.name2[0..n2], name2[0..n2]);
+    link.name2_len = n2;
+    const c1 = @min(comp1.len, 5);
+    @memcpy(link.comp1[0..c1], comp1[0..c1]);
+    link.comp1_len = c1;
+    const c2 = @min(comp2.len, 5);
+    @memcpy(link.comp2[0..c2], comp2[0..c2]);
+    link.comp2_len = c2;
+    return link;
+}
+
+fn findAtomForLink(
+    mdl: *const Model,
+    chain_id: u8,
+    seq_id: i32,
+    ins_code: u8,
+    comp_id: []const u8,
+    atom_name: []const u8,
+    altloc: u8,
+) ?u32 {
+    var fallback: ?u32 = null;
+    for (mdl.chains.items) |ch| {
+        const ch_slice = ch.authSlice();
+        const ch_char: u8 = if (ch_slice.len > 0) ch_slice[0] else ' ';
+        if (ch_char != chain_id) continue;
+        for (mdl.residues.items[ch.residue_start..ch.residue_end]) |res| {
+            const res_ic: u8 = if (res.ins_code == 0 or res.ins_code == ' ') ' ' else res.ins_code;
+            if (res.seq_id != seq_id or res_ic != ins_code) continue;
+            if (comp_id.len > 0 and !std.mem.eql(u8, res.compIdSlice(), comp_id)) continue;
+            for (res.atom_start..res.atom_end) |ai| {
+                const a = mdl.atoms.items[ai];
+                if (!std.mem.eql(u8, a.nameSlice(), atom_name)) continue;
+                if (a.altloc == altloc) return @intCast(ai);
+                if (fallback == null and (altloc == ' ' or a.altloc == ' ')) fallback = @intCast(ai);
+            }
+        }
+    }
+    return fallback;
+}
+
+fn applyPendingLinks(mdl: *Model, links: []const PendingLink) !void {
+    for (links) |link| {
+        const a1 = findAtomForLink(
+            mdl,
+            link.chain1,
+            link.seq1,
+            link.icode1,
+            link.comp1[0..link.comp1_len],
+            link.name1[0..link.name1_len],
+            link.alt1,
+        ) orelse continue;
+        const a2 = findAtomForLink(
+            mdl,
+            link.chain2,
+            link.seq2,
+            link.icode2,
+            link.comp2[0..link.comp2_len],
+            link.name2[0..link.name2_len],
+            link.alt2,
+        ) orelse continue;
+        if (a1 == a2) continue;
+        const exists = for (mdl.bonds.items) |b| {
+            if ((b.atom_1 == a1 and b.atom_2 == a2) or (b.atom_1 == a2 and b.atom_2 == a1)) break true;
+        } else false;
+        if (!exists) {
+            try mdl.bonds.append(mdl.allocator, .{
+                .atom_1 = a1,
+                .atom_2 = a2,
+                .order = .single,
+                .source = .struct_conn,
+            });
+        }
+    }
+}
+
 const ParseState = struct {
     mdl: Model,
     allocator: Allocator,
+    pending_links: std.ArrayListUnmanaged(PendingLink) = .empty,
 
     // Current chain tracking
     cur_chain_id: u8 = 0,
@@ -208,6 +359,7 @@ const ParseState = struct {
     }
 
     fn deinit(self: *ParseState) void {
+        self.pending_links.deinit(self.allocator);
         self.mdl.deinit();
     }
 
@@ -353,6 +505,10 @@ const ParseState = struct {
         self.mdl.original_atom_count = @intCast(self.mdl.atoms.items.len);
         // Apply chain-break detection based on seq_id gaps
         try detectChainBreaks(&self.mdl);
+        // Resolve SSBOND / LINK records into Model.bonds (.struct_conn)
+        if (self.pending_links.items.len > 0) {
+            try applyPendingLinks(&self.mdl, self.pending_links.items);
+        }
     }
 };
 
@@ -460,11 +616,24 @@ pub fn parse(allocator: Allocator, source: []const u8) PdbError!PdbParseResult {
             continue;
         }
 
+        // SSBOND / LINK records: capture as struct_conn bonds while passing through
+        if (std.mem.startsWith(u8, rec_type, "SSBOND")) {
+            if (parseSsbondLine(line)) |link| try state.pending_links.append(allocator, link);
+            try records.append(allocator, .{ .raw_line = line });
+            continue;
+        }
+        if (std.mem.startsWith(u8, rec_type, "LINK  ")) {
+            if (parseLinkLine(line)) |link| try state.pending_links.append(allocator, link);
+            try records.append(allocator, .{ .raw_line = line });
+            continue;
+        }
+
         // Everything else: passthrough
         try records.append(allocator, .{ .raw_line = line });
     }
 
     try state.finalize();
+    state.pending_links.deinit(allocator);
 
     return PdbParseResult{
         .model = state.mdl,
@@ -491,6 +660,9 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
 
     var header_records = std.ArrayListUnmanaged(PdbRecord).empty;
     errdefer header_records.deinit(allocator);
+
+    var header_links = std.ArrayListUnmanaged(PendingLink).empty;
+    defer header_links.deinit(allocator);
 
     var state = ParseState.init(allocator);
     errdefer state.deinit();
@@ -544,6 +716,9 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
         if (std.mem.startsWith(u8, rec_type, "ENDMDL")) {
             if (in_model_block) {
                 try state.finalize();
+                if (header_links.items.len > 0) {
+                    try applyPendingLinks(&state.mdl, header_links.items);
+                }
                 state.mdl.model_num = cur_model_num;
 
                 try entries.append(allocator, .{
@@ -599,6 +774,11 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
 
         // Non-coordinate records before first MODEL → header
         if (!has_model_records and !in_model_block) {
+            if (std.mem.startsWith(u8, rec_type, "SSBOND")) {
+                if (parseSsbondLine(line)) |link| try header_links.append(allocator, link);
+            } else if (std.mem.startsWith(u8, rec_type, "LINK  ")) {
+                if (parseLinkLine(line)) |link| try header_links.append(allocator, link);
+            }
             try header_records.append(allocator, .{ .raw_line = line });
         }
     }
@@ -606,6 +786,9 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
     // For single-model files (no MODEL records), finalize and add the one model
     if (!has_model_records and state.mdl.atoms.items.len > 0) {
         try state.finalize();
+        if (header_links.items.len > 0) {
+            try applyPendingLinks(&state.mdl, header_links.items);
+        }
         try entries.append(allocator, .{
             .model_num = 1,
             .model = state.mdl,
@@ -809,4 +992,37 @@ test "short ATOM line returns error" {
     const source = "ATOM      1  N   ALA A   1\n";
     const result = parseModel(testing.allocator, source);
     try testing.expectError(PdbError.InvalidCoordinateValue, result);
+}
+
+test "SSBOND and LINK records populate struct_conn bonds" {
+    const source =
+        \\SSBOND   1 CYS A    3    CYS A   40                          1555   1555  2.03
+        \\LINK         SG  CYS A   3                 SG  CYS A  40     1555   1555  2.03
+        \\ATOM      1  N   CYS A   3       0.000   0.000   0.000  1.00 10.00           N
+        \\ATOM      2  CA  CYS A   3       1.458   0.000   0.000  1.00 10.00           C
+        \\ATOM      3  CB  CYS A   3       2.000   1.400   0.000  1.00 10.00           C
+        \\ATOM      4  SG  CYS A   3       3.800   1.400   0.000  1.00 10.00           S
+        \\ATOM      5  N   CYS A  40       8.000   0.000   0.000  1.00 10.00           N
+        \\ATOM      6  CA  CYS A  40       6.542   0.000   0.000  1.00 10.00           C
+        \\ATOM      7  CB  CYS A  40       6.000   1.400   0.000  1.00 10.00           C
+        \\ATOM      8  SG  CYS A  40       5.830   1.400   0.000  1.00 10.00           S
+        \\END
+    ;
+    var mdl = try parseModel(testing.allocator, source);
+    defer mdl.deinit();
+    // Deduplicated: SSBOND and identical LINK produce one struct_conn bond (atoms 3 and 7)
+    try testing.expectEqual(@as(usize, 1), mdl.bonds.items.len);
+    const b = mdl.bonds.items[0];
+    try testing.expectEqual(@as(u32, 3), b.atom_1);
+    try testing.expectEqual(@as(u32, 7), b.atom_2);
+    try testing.expectEqual(model_mod.bond.BondSource.struct_conn, b.source);
+
+    const placer = @import("place/placer.zig");
+    _ = try placer.addHydrogensWithConfig(&mdl, null, null, .{});
+    // Neither disulfide SG should receive HG
+    for (mdl.atoms.items) |a| {
+        if (a.is_added and std.mem.eql(u8, a.nameSlice(), "HG")) {
+            return error.TestUnexpectedResult;
+        }
+    }
 }

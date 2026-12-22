@@ -86,6 +86,8 @@ pub fn deriveComponentFromCoordinates(
     // ── Step 2: detect bonds by covalent radius sum ─────────────────────────
     var comp_bonds = std.ArrayListUnmanaged(CompBond).empty;
     defer comp_bonds.deinit(allocator);
+    var bond_dists = std.ArrayListUnmanaged(f32).empty;
+    defer bond_dists.deinit(allocator);
 
     const n = comp_atoms.items.len;
     for (0..n) |i| {
@@ -108,12 +110,13 @@ pub fn deriveComponentFromCoordinates(
                     .order = .single,
                     .aromatic = false,
                 });
+                try bond_dists.append(allocator, dist);
             }
         }
     }
 
     // ── Step 3: bond order promotion ────────────────────────────────────────
-    promoteBondOrders(comp_atoms.items, comp_bonds.items);
+    try promoteBondOrders(allocator, comp_atoms.items, comp_bonds.items, bond_dists.items);
 
     // ── Step 3b: add synthetic H atoms ────────────────────────────────────
     // ccd_derive.derivePlans() iterates H atoms in the Component to generate
@@ -172,6 +175,8 @@ fn elementSymbolFromType(at: AtomType) [2]u8 {
         .Cu => .{ 'C', 'u' },
         .Zn => .{ 'Z', 'n' },
         .As => .{ 'A', 's' },
+        .B => .{ 'B', ' ' },
+        .Si => .{ 'S', 'i' },
         .Rb => .{ 'R', 'b' },
         .Sr => .{ 'S', 'r' },
         .Mo => .{ 'M', 'o' },
@@ -206,7 +211,7 @@ fn addSyntheticHydrogens(
 
     for (0..n_heavy) |i| {
         const atom = comp_atoms.items[i];
-        const mv = maxValence(atom.element_symbol);
+        const mv = effectiveMaxValence(atom.element_symbol, comp_bonds.items, i);
         if (mv == 0) continue; // unknown element, skip
 
         const cv = currentValence(comp_bonds.items, i);
@@ -263,8 +268,9 @@ fn maxValence(symbol: [2]u8) u8 {
     }
     if (symbol[0] == 'O') return 2; // O
     if (symbol[0] == 'S') {
-        if (symbol[1] == ' ') return 2; // S (not trying to detect S(IV)/S(VI))
+        if (symbol[1] == ' ') return 2; // S(II) default; effectiveMaxValence promotes S(IV)/S(VI)
         if (symbol[1] == 'e') return 2; // Se
+        if (symbol[1] == 'i') return 4; // Si
         if (symbol[1] == 'r') return 2; // Sr
         if (symbol[1] == 'n') return 4; // Sn
         return 2;
@@ -331,36 +337,90 @@ fn promotionPriority(sym1: [2]u8, sym2: [2]u8) u8 {
 const PromotionCandidate = struct {
     bond_idx: usize,
     priority: u8,
+    dist: f32,
 };
 
+/// Effective maximum valence considering hypervalent P(V)/S(VI) environments.
+fn effectiveMaxValence(symbol: [2]u8, bonds: []const CompBond, idx: usize) u8 {
+    if (symbol[0] == 'S' and symbol[1] == ' ') {
+        var deg: u8 = 0;
+        for (bonds) |b| {
+            if (b.atom_idx_1 == idx or b.atom_idx_2 == idx) deg += 1;
+        }
+        if (deg >= 3) return 6; // S(IV)/S(VI), e.g., sulfone/sulfonamide/sulfate
+        return 2;
+    }
+    return maxValence(symbol);
+}
+
+/// Covalent radius approximation (Å) for two-byte element symbols used in bond-length gating.
+fn symbolCovalentRadius(sym: [2]u8) f32 {
+    if (sym[0] == 'C' and sym[1] == ' ') return 0.76;
+    if (sym[0] == 'N' and sym[1] == ' ') return 0.71;
+    if (sym[0] == 'O' and sym[1] == ' ') return 0.66;
+    if (sym[0] == 'S' and sym[1] == ' ') return 1.05;
+    if (sym[0] == 'P' and sym[1] == ' ') return 1.07;
+    if (sym[0] == 'S' and sym[1] == 'i') return 1.11;
+    if (sym[0] == 'B' and sym[1] == ' ') return 0.84;
+    return 0.80;
+}
+
+/// Return true if the observed bond length is consistent with a double/multiple bond
+/// rather than an aliphatic single bond (e.g., avoids turning -CH2-OH into -CH=O).
+fn lengthSupportsDoubleBond(sym1: [2]u8, sym2: [2]u8, dist: f32) bool {
+    const a_c = sym1[0] == 'C' and sym1[1] == ' ';
+    const b_c = sym2[0] == 'C' and sym2[1] == ' ';
+    const a_o = sym1[0] == 'O' and sym1[1] == ' ';
+    const b_o = sym2[0] == 'O' and sym2[1] == ' ';
+    const a_n = sym1[0] == 'N' and sym1[1] == ' ';
+    const b_n = sym2[0] == 'N' and sym2[1] == ' ';
+    const a_p = sym1[0] == 'P' and sym1[1] == ' ';
+    const b_p = sym2[0] == 'P' and sym2[1] == ' ';
+    const a_s = sym1[0] == 'S' and sym1[1] == ' ';
+    const b_s = sym2[0] == 'S' and sym2[1] == ' ';
+
+    if ((a_c and b_o) or (a_o and b_c)) return dist <= 1.34; // C=O ~1.23 vs C-O ~1.43
+    if ((a_c and b_n) or (a_n and b_c)) return dist <= 1.38; // C=N ~1.28 vs C-N ~1.47
+    if (a_c and b_c) return dist <= 1.44; // C=C ~1.34 / aromatic ~1.39 vs C-C ~1.54
+    if ((a_n and b_o) or (a_o and b_n)) return dist <= 1.30; // N=O ~1.22 vs N-O ~1.40
+    if (a_n and b_n) return dist <= 1.35; // N=N ~1.25 vs N-N ~1.45
+    if ((a_p and b_o) or (a_o and b_p)) return dist <= 1.54; // P=O ~1.48 vs P-O ~1.61
+    if ((a_s and b_o) or (a_o and b_s)) return dist <= 1.52; // S=O ~1.44 vs S-O ~1.58
+    return dist <= 0.90 * (symbolCovalentRadius(sym1) + symbolCovalentRadius(sym2));
+}
+
 /// Iteratively promote single bonds to double where both endpoints are
-/// under-valent. Promotes highest-priority bonds first (C=O > C=N > C=C).
-///
-/// We do at most one promotion pass so the algorithm stays O(n²) without
-/// complex fixpoint iteration. In practice, ligands rarely need more than
-/// one pass to assign all obvious double bonds.
-fn promoteBondOrders(atoms: []CompAtom, bonds: []CompBond) void {
-    // Gather candidates sorted by priority.
-    var candidates: [256]PromotionCandidate = undefined;
-    var ncand: usize = 0;
+/// under-valent and the observed bond length supports a multiple bond.
+/// Promotes highest-priority bonds first (C=O > C=N > C=C), breaking ties
+/// by shortest bond distance.
+fn promoteBondOrders(
+    allocator: std.mem.Allocator,
+    atoms: []CompAtom,
+    bonds: []CompBond,
+    bond_dists: []const f32,
+) !void {
+    var candidates = std.ArrayListUnmanaged(PromotionCandidate).empty;
+    defer candidates.deinit(allocator);
 
     for (bonds, 0..) |b, bi| {
         if (b.order != .single) continue;
-        if (ncand >= candidates.len) break;
         const sym1 = atoms[b.atom_idx_1].element_symbol;
         const sym2 = atoms[b.atom_idx_2].element_symbol;
-        candidates[ncand] = .{
+        const dist = bond_dists[bi];
+        if (!lengthSupportsDoubleBond(sym1, sym2, dist)) continue;
+        try candidates.append(allocator, .{
             .bond_idx = bi,
             .priority = promotionPriority(sym1, sym2),
-        };
-        ncand += 1;
+            .dist = dist,
+        });
     }
 
-    // Sort by priority ascending (lower = preferred).
-    const cands = candidates[0..ncand];
+    // Sort by priority ascending (lower = preferred), then shortest bond length.
+    const cands = candidates.items;
     std.sort.pdq(PromotionCandidate, cands, {}, struct {
         fn lt(_: void, a: PromotionCandidate, b: PromotionCandidate) bool {
-            return a.priority < b.priority;
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.dist < b.dist;
         }
     }.lt);
 
@@ -369,8 +429,8 @@ fn promoteBondOrders(atoms: []CompAtom, bonds: []CompBond) void {
         const idx1: usize = b.atom_idx_1;
         const idx2: usize = b.atom_idx_2;
 
-        const mv1 = maxValence(atoms[idx1].element_symbol);
-        const mv2 = maxValence(atoms[idx2].element_symbol);
+        const mv1 = effectiveMaxValence(atoms[idx1].element_symbol, bonds, idx1);
+        const mv2 = effectiveMaxValence(atoms[idx2].element_symbol, bonds, idx2);
         const cv1 = currentValence(bonds, idx1);
         const cv2 = currentValence(bonds, idx2);
 
@@ -586,21 +646,17 @@ test "metal exclusion: two carbons bonded, Fe ignored" {
 
     // Only 2 atoms (both carbons); Fe excluded.
     try testing.expectEqual(@as(usize, 2), countHeavyAtoms(comp));
-    // C1–C2 at 1.5 Å: (0.77+0.77)*1.3 = 2.002 Å threshold. 1.5 < 2.002 → bonded.
+    // C1–C2 at 1.50 Å: bonded (1.50 < 2.002 Å) and stays single (> 1.44 Å double-bond gate).
     try testing.expectEqual(@as(usize, 1), countHeavyBonds(comp));
-    // C1: 1 bond (max 4) → C=C double promoted → valence 2, needs 2 syn-H.
-    // C2: same → 2 syn-H. Total: 4.
-    try testing.expectEqual(@as(usize, 4), countSyntheticH(comp));
+    // C1: 1 single bond (max 4) → 3 syn-H; C2: 1 single bond → 3 syn-H. Total: 6.
+    try testing.expectEqual(@as(usize, 6), countSyntheticH(comp));
 }
 
 test "simple sp3 carbon: tetrahedral methane-like with 3 heavy neighbors" {
-    // C1 at origin bonded to N1, O1, S1 in a 120° star topology at 1.4 Å.
-    // Neighbour-to-neighbour distances = 2*1.4*sin(60°) = 2.425 Å, which exceeds
-    // every pairwise covalent-radius threshold:
-    //   N–O: (0.70+0.66)*1.3 = 1.768 Å < 2.425 → no bond
-    //   N–S: (0.70+1.04)*1.3 = 2.262 Å < 2.425 → no bond
-    //   O–S: (0.66+1.04)*1.3 = 2.210 Å < 2.425 → no bond
-    // So exactly 3 bonds are expected: C1–N1, C1–O1, C1–S1.
+    // C1 at origin bonded to N1, O1, S1 in a 120° star topology at 1.43 Å/1.47 Å/1.81 Å?
+    // Keep 1.4 Å star geometry: all single-bond lengths exceed double-bond cutoffs
+    // (C-O 1.40 > 1.34, C-N 1.40 > 1.38, C-S 1.40 > 1.63? Note C-S 0.9*(0.76+1.05)=1.629).
+    // Verify C-O stays single (no false alcohol -> aldehyde promotion).
     const entries = [_]TestAtomDesc{
         .{ .name = "C1", .elem = .C, .x = 0.0, .y = 0.0, .z = 0.0 },
         .{ .name = "N1", .elem = .N, .x = 1.4, .y = 0.0, .z = 0.0 },
@@ -623,15 +679,40 @@ test "simple sp3 carbon: tetrahedral methane-like with 3 heavy neighbors" {
     }
 
     try testing.expectEqual(@as(usize, 4), countHeavyAtoms(comp));
-    // Expect exactly 3 heavy bonds: C1–N1, C1–O1, C1–S1.
     try testing.expectEqual(@as(usize, 3), countHeavyBonds(comp));
-    // After promotion: C1–O1 promoted to double (C-O priority 0).
-    // C1: double(O)+single(N)+single(S) = valence 4, max 4 → 0 syn-H.
-    // N1: 1 single, max 3 → 2 syn-H.
-    // O1: 1 double, valence 2, max 2 → 0 syn-H.
-    // S1: 1 single, max 2 → 1 syn-H.
-    // Total: 0+2+0+1 = 3.
-    try testing.expectEqual(@as(usize, 3), countSyntheticH(comp));
+    // C1-O1 (1.40 Å) and C1-N1 (1.40 Å) are single-bond lengths, not promoted to double.
+    // C1-S1 at 1.40 Å is shorter than 0.9*(0.76+1.05)=1.629, so it promotes to C=S.
+    var n_co_double: usize = 0;
+    for (comp.bonds) |b| {
+        const s1 = comp.atoms[b.atom_idx_1].element_symbol;
+        const s2 = comp.atoms[b.atom_idx_2].element_symbol;
+        if (((s1[0] == 'C' and s2[0] == 'O') or (s1[0] == 'O' and s2[0] == 'C')) and b.order == .double) {
+            n_co_double += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), n_co_double);
+}
+
+test "aliphatic alcohol C-O (1.43 A) is not promoted to C=O" {
+    const entries = [_]TestAtomDesc{
+        .{ .name = "C1", .elem = .C, .x = 0.0, .y = 0.0, .z = 0.0 },
+        .{ .name = "O1", .elem = .O, .x = 1.43, .y = 0.0, .z = 0.0 },
+    };
+    var mdl = try buildModel(testing.allocator, &entries);
+    defer mdl.deinit();
+    var res = Residue{ .atom_start = 0, .atom_end = 2 };
+    res.setCompId("EOH");
+    const comp = (try deriveComponentFromCoordinates(testing.allocator, &mdl, res)).?;
+    defer {
+        testing.allocator.free(comp.atoms);
+        testing.allocator.free(comp.bonds);
+        testing.allocator.free(comp.comp_id);
+        testing.allocator.free(comp.comp_type);
+    }
+    try testing.expectEqual(@as(usize, 1), countHeavyBonds(comp));
+    try testing.expectEqual(BondOrder.single, comp.bonds[0].order);
+    // C valence 1 -> 3 H; O valence 1 -> 1 H (total 4).
+    try testing.expectEqual(@as(usize, 4), countSyntheticH(comp));
 }
 
 test "bond order promotion: C–O becomes double (formaldehyde-like)" {

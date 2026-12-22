@@ -134,8 +134,8 @@ test "sentinel position detected" {
         .pos = .{ .x = 1.0, .y = 2.0, .z = 3.0 },
     });
 
-    // Add a sentinel atom
-    var sentinel = Atom{ .pos = .{ .x = 1000.0, .y = 1000.0, .z = 1000.0 } };
+    // Add a sentinel atom (using Mover.ABSENT_H_POS = 1.0e9)
+    var sentinel = Atom{ .pos = mover_mod.Mover.ABSENT_H_POS };
     sentinel.is_added = true;
     sentinel.is_hydrogen = true;
     sentinel.setName("HD1");

@@ -386,8 +386,17 @@ test "executePlan hxy places linear H" {
 /// Execute a single placement plan: find reference atoms, compute H position, add to model.
 /// Returns the placement result (placed / skipped / missing ref).
 pub fn executePlan(mdl: *Model, res: Residue, res_idx: u32, plan: *const standard.PlacementPlan, bonds: ?[]const topology.BondEntry, target_altloc: u8, mode: bond_policy.BondLengthMode) !PlaceResult {
-    // Resolve parent heavy atom (connected[0]) for metadata and position
-    const base_atom = findAtom(mdl, res, plan.connected[0], target_altloc) orelse return .missing_parent;
+    // For `.hxr2_planar`, `connected[0]` and `connected[1]` are flanking neighbors,
+    // so resolve the true center parent atom before checking `bonded_inter_residue`,
+    // inheriting `ParentMeta`, and adjusting bond length by parent element.
+    const neighbor0_atom = findAtom(mdl, res, plan.connected[0], target_altloc) orelse return .missing_parent;
+    const base_atom = if (plan.placement_type == .hxr2_planar)
+        (if (bonds) |b|
+            lookup.findBondedAtomBetweenAtom(mdl, res, b, plan.connected[0], plan.connected[1], target_altloc)
+        else
+            lookup.findAtomBetweenAtom(mdl, res, plan.connected[0], plan.connected[1], target_altloc)) orelse return .missing_ref
+    else
+        neighbor0_atom;
 
     // Skip H placement if parent atom is involved in an inter-residue bond
     // (e.g. disulfide SG, glycosidic leaving O) — the bond already satisfies valence.
@@ -495,13 +504,10 @@ pub fn executePlan(mdl: *Model, res: Residue, res_idx: u32, plan: *const standar
         },
 
         .hxr2_planar => {
-            // connected[0] and connected[1] are neighbors; center is the atom between them
-            const n1_pos = base_atom.pos;
+            // connected[0] and connected[1] are neighbors; base_atom is already the resolved center atom
+            const n1_pos = neighbor0_atom.pos;
             const n2_pos = findAtomPos(mdl, res, plan.connected[1], target_altloc) orelse return .missing_ref;
-            const center_pos = (if (bonds) |b|
-                findBondedAtomBetween(mdl, res, b, plan.connected[0], plan.connected[1], target_altloc)
-            else
-                findAtomBetween(mdl, res, plan.connected[0], plan.connected[1], target_altloc)) orelse return .missing_ref;
+            const center_pos = base_atom.pos;
 
             const h_pos = geometry.placeHXR2Planar(
                 center_pos.cast(f64),

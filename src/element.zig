@@ -53,6 +53,8 @@ pub const AtomType = enum(u8) {
     Nacc, // nitrogen acceptor (1.55 Å)
 
     // Others
+    B, // boron
+    Si, // silicon
     O, // oxygen (1.40 Å, acceptor)
     P, // phosphorus (1.80 Å)
     S, // sulfur (1.80 Å, acceptor)
@@ -128,8 +130,10 @@ const atom_type_table: [AtomType.count]AtomTypeInfo = build: {
     table[@backingInt(AtomType.Nacc)] = .{ .explicit_radius = 1.55, .implicit_radius = 1.70, .covalent_radius = 0.70, .flags = A };
 
     // Others
+    table[@backingInt(AtomType.B)] = .{ .explicit_radius = 1.92, .implicit_radius = 1.92, .covalent_radius = 0.84, .flags = NONE };
+    table[@backingInt(AtomType.Si)] = .{ .explicit_radius = 2.10, .implicit_radius = 2.10, .covalent_radius = 1.11, .flags = NONE };
     table[@backingInt(AtomType.O)] = .{ .explicit_radius = 1.40, .implicit_radius = 1.50, .covalent_radius = 0.66, .flags = A };
-    table[@backingInt(AtomType.P)] = .{ .explicit_radius = 1.80, .implicit_radius = 1.80, .covalent_radius = 1.80, .flags = NONE };
+    table[@backingInt(AtomType.P)] = .{ .explicit_radius = 1.80, .implicit_radius = 1.80, .covalent_radius = 1.07, .flags = NONE };
     table[@backingInt(AtomType.S)] = .{ .explicit_radius = 1.80, .implicit_radius = 1.90, .covalent_radius = 1.04, .flags = A };
     table[@backingInt(AtomType.Se)] = .{ .explicit_radius = 1.90, .implicit_radius = 1.90, .covalent_radius = 1.17, .flags = A };
     table[@backingInt(AtomType.F)] = .{ .explicit_radius = 1.30, .implicit_radius = 1.30, .covalent_radius = 0.58, .flags = A };
@@ -187,6 +191,8 @@ const symbol_map = std.StaticStringMap(AtomType).initComptime(.{
     .{ "D ", .H },
     .{ "C ", .C },
     .{ "N ", .N },
+    .{ "B ", .B },
+    .{ "Si", .Si },
     .{ "O ", .O },
     .{ "P ", .P },
     .{ "S ", .S },

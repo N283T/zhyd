@@ -33,6 +33,8 @@ pub fn elementSymbol(atom_type: AtomType) []const u8 {
         .Cu => "Cu",
         .Zn => "Zn",
         .As => "As",
+        .B => "B",
+        .Si => "Si",
         .Rb => "Rb",
         .Sr => "Sr",
         .Mo => "Mo",

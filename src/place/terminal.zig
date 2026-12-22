@@ -299,6 +299,48 @@ pub fn place3primeOH(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8,
     return .{ .placed = 1, .skipped = 0 };
 }
 
+/// Place HO5' on 5' terminal nucleotide residues when phosphate P is absent.
+/// O5' is sp3 with 1 heavy-atom neighbor (C5'); uses h3xr geometry with C4' reference.
+pub fn place5primeOH(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8, mode: bond_policy.BondLengthMode) !NtermResult {
+    const o5_atom = findAtom(mdl, res, .{ ' ', 'O', '5', '\'' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+    const c5_pos = findAtomPos(mdl, res, .{ ' ', 'C', '5', '\'' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+    const c4_pos = findAtomPos(mdl, res, .{ ' ', 'C', '4', '\'' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+
+    var meta = ParentMeta.fromAtom(o5_atom);
+    if (target_altloc != ' ') meta.altloc = target_altloc;
+
+    const ho5_name = padName("HO5'");
+    if (existsInResidue(mdl, res, ho5_name, meta.altloc)) {
+        return .{ .placed = 0, .skipped = 1 };
+    }
+
+    const o5_64 = o5_atom.pos.cast(f64);
+    const c5_64 = math_mod.Vec3(f64){ .x = c5_pos.x, .y = c5_pos.y, .z = c5_pos.z };
+    const c4_64 = math_mod.Vec3(f64){ .x = c4_pos.x, .y = c4_pos.y, .z = c4_pos.z };
+
+    const bond_len: f64 = bond_policy.adjustedBondLength(mode, 0.97, o5_atom.element_type, .Hpol);
+    const h64 = geometry.placeH3XR(o5_64, c5_64, c4_64, bond_len, 109.5, 180.0);
+    const h_pos = Vec3f32{ .x = @floatCast(h64.x), .y = @floatCast(h64.y), .z = @floatCast(h64.z) };
+
+    const hpol_info = element.AtomType.Hpol.info();
+    var atom = Atom{
+        .pos = h_pos,
+        .element_type = .Hpol,
+        .residue_idx = res_idx,
+        .is_hydrogen = true,
+        .is_added = true,
+        .vdw_radius = hpol_info.explicit_radius,
+        .altloc = meta.altloc,
+        .occupancy = meta.occupancy,
+        .b_factor = meta.b_factor,
+        .flags = .{ .donor = true },
+        .mover_hint = .rotate,
+    };
+    atom.setName("HO5'");
+    try mdl.atoms.append(mdl.allocator, atom);
+    return .{ .placed = 1, .skipped = 0 };
+}
+
 /// Check if a residue has a nucleotide sugar-phosphate backbone (has O3' atom).
 pub fn isNucleotideResidue(mdl: *const Model, res: Residue) bool {
     const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
