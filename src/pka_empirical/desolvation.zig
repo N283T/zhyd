@@ -13,13 +13,26 @@ pub const Burial = struct {
     volume: f64,
 };
 
+const HeavyEntry = struct {
+    x: f64,
+    y: f64,
+    z: f64,
+    rel_vol: f64,
+    residue_idx: u32,
+    res_num: i32,
+    chain_key: u32,
+};
+
 /// Count and volume sum around `center`, skipping atoms whose (residue
 /// number, chain) equal those of `group_atom` (insertion code ignored). With
 /// Q1 only atoms of the group atom's own residue are skipped. Virtual atoms
 /// (Q3 C-terminal oxygen) never count.
 pub fn burial(conf: *const sites.Conformation, group_atom: u32, center: sites.Vec, params: Parameters) Burial {
     const ga = conf.atoms.items[group_atom];
-    const min4 = std.math.pow(f64, params.desolv_min_distance, 4);
+    const min2 = params.desolv_min_distance * params.desolv_min_distance;
+    const min4 = min2 * min2;
+    const vol_r2 = params.desolv_volume_radius * params.desolv_volume_radius;
+    const cnt_r2 = params.desolv_count_radius * params.desolv_count_radius;
     var count: f64 = 0;
     var volume: f64 = 0;
     for (conf.atoms.items) |a| {
@@ -27,12 +40,15 @@ pub fn burial(conf: *const sites.Conformation, group_atom: u32, center: sites.Ve
         if (params.fixes.q1) {
             if (a.residue_idx == ga.residue_idx) continue;
         } else if (a.res_num == ga.res_num and a.chain_key == ga.chain_key) continue;
-        const d = a.pos.distance(center);
-        if (d < params.desolv_volume_radius) {
-            const d4 = d * d * d * d;
+        const dx = a.pos.x - center.x;
+        const dy = a.pos.y - center.y;
+        const dz = a.pos.z - center.z;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < vol_r2) {
+            const d4 = d2 * d2;
             volume += params_mod.relativeVolume(sites.volumeClass(a)) / @max(min4, d4);
         }
-        if (d < params.desolv_count_radius) count += 1;
+        if (d2 < cnt_r2) count += 1;
     }
     return .{ .count = count, .volume = volume };
 }
@@ -55,10 +71,192 @@ pub fn shift(q: f64, volume: f64, w: f64, params: Parameters) f64 {
     return q * params.desolv_prefactor * @max(0.0, volume - params.desolv_volume_offset) * s;
 }
 
-/// Fill count, weight and desolvation of every titratable group and ion. The
-/// desolvation shift is multiplied by the site kind's scale factor (1.0
-/// unless overridden).
+/// Fill count, weight and desolvation of every titratable group and ion.
+/// Uses a precomputed heavy-atom table + 3D spatial grid with sqrt-free squared
+/// distances (d^4 = (d^2)^2), falling back to a direct sqrt-free scan for small
+/// conformations or huge bounding boxes.
 pub fn apply(conf: *sites.Conformation, params: Parameters) void {
+    const allocator = conf.allocator;
+    const max_r = @max(params.desolv_volume_radius, params.desolv_count_radius);
+    const vol_r2 = params.desolv_volume_radius * params.desolv_volume_radius;
+    const cnt_r2 = params.desolv_count_radius * params.desolv_count_radius;
+    const min2 = params.desolv_min_distance * params.desolv_min_distance;
+    const min4 = min2 * min2;
+
+    // Collect heavy non-virtual atoms once with precomputed relative volume.
+    var heavy = std.ArrayListUnmanaged(HeavyEntry).empty;
+    defer heavy.deinit(allocator);
+    heavy.ensureTotalCapacity(allocator, conf.atoms.items.len) catch {
+        applyFallback(conf, params);
+        return;
+    };
+
+    var lo_x: f64 = std.math.inf(f64);
+    var lo_y: f64 = std.math.inf(f64);
+    var lo_z: f64 = std.math.inf(f64);
+    var hi_x: f64 = -std.math.inf(f64);
+    var hi_y: f64 = -std.math.inf(f64);
+    var hi_z: f64 = -std.math.inf(f64);
+
+    for (conf.atoms.items) |a| {
+        if (!a.isHeavy() or a.virtual) continue;
+        if (!std.math.isFinite(a.pos.x) or !std.math.isFinite(a.pos.y) or !std.math.isFinite(a.pos.z)) continue;
+        lo_x = @min(lo_x, a.pos.x);
+        lo_y = @min(lo_y, a.pos.y);
+        lo_z = @min(lo_z, a.pos.z);
+        hi_x = @max(hi_x, a.pos.x);
+        hi_y = @max(hi_y, a.pos.y);
+        hi_z = @max(hi_z, a.pos.z);
+        heavy.appendAssumeCapacity(.{
+            .x = a.pos.x,
+            .y = a.pos.y,
+            .z = a.pos.z,
+            .rel_vol = params_mod.relativeVolume(sites.volumeClass(a)),
+            .residue_idx = a.residue_idx,
+            .res_num = a.res_num,
+            .chain_key = a.chain_key,
+        });
+    }
+
+    const n_heavy = heavy.items.len;
+    if (n_heavy == 0) {
+        applyFallback(conf, params);
+        return;
+    }
+
+    // Build spatial grid (cell size 10 Å) when large enough to benefit.
+    const cell_size: f64 = 10.0;
+    const inv_cell: f64 = 1.0 / cell_size;
+    const nx_f = @floor((hi_x - lo_x) * inv_cell) + 1.0;
+    const ny_f = @floor((hi_y - lo_y) * inv_cell) + 1.0;
+    const nz_f = @floor((hi_z - lo_z) * inv_cell) + 1.0;
+    const can_grid = n_heavy >= 128 and
+        nx_f <= 4096.0 and ny_f <= 4096.0 and nz_f <= 4096.0 and
+        (nx_f * ny_f * nz_f) <= 2_000_000.0;
+
+    if (!can_grid) {
+        for (conf.groups.items) |*g| {
+            if (!(g.isTitratable() or g.gtype == .ion)) continue;
+            const ga = conf.atoms.items[g.group_atom];
+            const c = g.center;
+            var count: f64 = 0;
+            var volume: f64 = 0;
+            for (heavy.items) |h| {
+                if (params.fixes.q1) {
+                    if (h.residue_idx == ga.residue_idx) continue;
+                } else if (h.res_num == ga.res_num and h.chain_key == ga.chain_key) continue;
+                const dx = h.x - c.x;
+                const dy = h.y - c.y;
+                const dz = h.z - c.z;
+                const d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < vol_r2) {
+                    const d4 = d2 * d2;
+                    volume += h.rel_vol / @max(min4, d4);
+                }
+                if (d2 < cnt_r2) count += 1;
+            }
+            g.count = count;
+            g.weight = weight(count, params);
+            if (g.isTitratable()) g.desolvation = shift(g.q, volume, g.weight, params) * params.desolvation_scale.get(g.kind.?);
+        }
+        return;
+    }
+
+    const nx: usize = @intFromFloat(nx_f);
+    const ny: usize = @intFromFloat(ny_f);
+    const nz: usize = @intFromFloat(nz_f);
+    const n_cells: usize = nx * ny * nz;
+    const offsets = allocator.alloc(u32, n_cells + 1) catch {
+        applyFallback(conf, params);
+        return;
+    };
+    defer allocator.free(offsets);
+    @memset(offsets, 0);
+
+    for (heavy.items) |h| {
+        const cx: usize = @min(nx - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.x - lo_x) * inv_cell)))));
+        const cy: usize = @min(ny - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.y - lo_y) * inv_cell)))));
+        const cz: usize = @min(nz - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.z - lo_z) * inv_cell)))));
+        offsets[(cz * ny + cy) * nx + cx + 1] += 1;
+    }
+    for (0..n_cells) |i| offsets[i + 1] += offsets[i];
+
+    // Reorder HeavyEntry directly into cell-contiguous layout for L1 cache locality.
+    const sorted = allocator.alloc(HeavyEntry, n_heavy) catch {
+        applyFallback(conf, params);
+        return;
+    };
+    defer allocator.free(sorted);
+    const cursor = allocator.alloc(u32, n_cells) catch {
+        applyFallback(conf, params);
+        return;
+    };
+    defer allocator.free(cursor);
+    @memcpy(cursor, offsets[0..n_cells]);
+
+    for (heavy.items) |h| {
+        const cx: usize = @min(nx - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.x - lo_x) * inv_cell)))));
+        const cy: usize = @min(ny - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.y - lo_y) * inv_cell)))));
+        const cz: usize = @min(nz - 1, @as(usize, @intFromFloat(@max(0.0, @floor((h.z - lo_z) * inv_cell)))));
+        const cell = (cz * ny + cy) * nx + cx;
+        sorted[cursor[cell]] = h;
+        cursor[cell] += 1;
+    }
+
+    const r_steps: i64 = @intFromFloat(@ceil(max_r * inv_cell));
+    const nx_i: i64 = @intCast(nx);
+    const ny_i: i64 = @intCast(ny);
+    const nz_i: i64 = @intCast(nz);
+
+    for (conf.groups.items) |*g| {
+        if (!(g.isTitratable() or g.gtype == .ion)) continue;
+        const ga = conf.atoms.items[g.group_atom];
+        const c = g.center;
+        const qx: i64 = @intFromFloat(@floor((c.x - lo_x) * inv_cell));
+        const qy: i64 = @intFromFloat(@floor((c.y - lo_y) * inv_cell));
+        const qz: i64 = @intFromFloat(@floor((c.z - lo_z) * inv_cell));
+        const x0: i64 = @max(0, qx - r_steps);
+        const x1: i64 = @min(nx_i - 1, qx + r_steps);
+        const y0: i64 = @max(0, qy - r_steps);
+        const y1: i64 = @min(ny_i - 1, qy + r_steps);
+        const z0: i64 = @max(0, qz - r_steps);
+        const z1: i64 = @min(nz_i - 1, qz + r_steps);
+
+        var count: f64 = 0;
+        var volume: f64 = 0;
+        if (x0 <= x1 and y0 <= y1 and z0 <= z1) {
+            var cz = z0;
+            while (cz <= z1) : (cz += 1) {
+                const cz_off = @as(usize, @intCast(cz)) * ny;
+                var cy = y0;
+                while (cy <= y1) : (cy += 1) {
+                    const row_start = (cz_off + @as(usize, @intCast(cy))) * nx;
+                    const start = offsets[row_start + @as(usize, @intCast(x0))];
+                    const end = offsets[row_start + @as(usize, @intCast(x1)) + 1];
+                    for (sorted[start..end]) |h| {
+                        if (params.fixes.q1) {
+                            if (h.residue_idx == ga.residue_idx) continue;
+                        } else if (h.res_num == ga.res_num and h.chain_key == ga.chain_key) continue;
+                        const dx = h.x - c.x;
+                        const dy = h.y - c.y;
+                        const dz = h.z - c.z;
+                        const d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 < vol_r2) {
+                            const d4 = d2 * d2;
+                            volume += h.rel_vol / @max(min4, d4);
+                        }
+                        if (d2 < cnt_r2) count += 1;
+                    }
+                }
+            }
+        }
+        g.count = count;
+        g.weight = weight(count, params);
+        if (g.isTitratable()) g.desolvation = shift(g.q, volume, g.weight, params) * params.desolvation_scale.get(g.kind.?);
+    }
+}
+
+fn applyFallback(conf: *sites.Conformation, params: Parameters) void {
     for (conf.groups.items) |*g| {
         if (!(g.isTitratable() or g.gtype == .ion)) continue;
         const b = burial(conf, g.group_atom, g.center, params);

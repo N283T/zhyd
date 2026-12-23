@@ -56,6 +56,7 @@ pub fn fromPrediction(
                 .auth_seq_id = res.auth_seq_id,
                 .ins_code = res.ins_code,
             },
+            .residue_idx = site.residue_idx,
             .state = state,
             .source = .pka,
         };
@@ -136,4 +137,49 @@ test "user overrides win over pKa-derived states" {
     const winner = merged.findEntry(&mdl, his_idx.?).?;
     try testing.expectEqual(protonation.Source.user, winner.source);
     try testing.expectEqual(protonation.HisState.hid, winner.state.his);
+}
+
+test "pKa-derived overrides do not leak across chains with swapped auth/label IDs" {
+    var mdl = Model.init(testing.allocator);
+    defer mdl.deinit();
+
+    // Chain 0: auth="A", label="B"; Chain 1: auth="B", label="A", both with HIS seq 10.
+    var c0 = model_mod.Chain{ .residue_start = 0, .residue_end = 1 };
+    c0.setAuthAsymId("A");
+    c0.setLabelAsymId("B");
+    var c1 = model_mod.Chain{ .residue_start = 1, .residue_end = 2 };
+    c1.setAuthAsymId("B");
+    c1.setLabelAsymId("A");
+    try mdl.chains.appendSlice(testing.allocator, &.{ c0, c1 });
+
+    var r0 = model_mod.Residue{ .chain_idx = 0, .seq_id = 10, .auth_seq_id = 10, .atom_start = 0, .atom_end = 0 };
+    r0.setCompId("HIS");
+    var r1 = model_mod.Residue{ .chain_idx = 1, .seq_id = 10, .auth_seq_id = 10, .atom_start = 0, .atom_end = 0 };
+    r1.setCompId("HIS");
+    try mdl.residues.appendSlice(testing.allocator, &.{ r0, r1 });
+
+    const sites = [_]pka.SiteResult{.{
+        .residue_idx = 0,
+        .kind = .his,
+        .center = .{ .x = 0, .y = 0, .z = 0 },
+        .terms = .{ .model = 6.5 },
+        .predicted_pka = 7.8,
+        .burial_fraction = 0,
+        .confidence = .high,
+    }};
+    const prediction = pka.Prediction{
+        .allocator = testing.allocator,
+        .sites = @constCast(&sites),
+        .excluded = &.{},
+        .omitted_sites = 0,
+        .parameter_version = "test",
+        .engine = "test",
+    };
+
+    var overrides = try fromPrediction(testing.allocator, &mdl, &prediction, 7.0, null);
+    defer overrides.deinit();
+
+    // Residue 0 gets HIP; residue 1 in the other chain must NOT receive it.
+    try testing.expect(overrides.findEntry(&mdl, 0) != null);
+    try testing.expectEqual(@as(?*const protonation.Entry, null), overrides.findEntry(&mdl, 1));
 }

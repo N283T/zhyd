@@ -8,8 +8,10 @@ const Allocator = std.mem.Allocator;
 const zhyd = @import("root.zig");
 const timing = zhyd.timing;
 
+threadlocal var tls_threaded: std.Io.Threaded = .init_single_threaded;
+
 fn defaultIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+    return tls_threaded.io();
 }
 
 pub const Engine = enum {
@@ -86,13 +88,34 @@ pub fn processSource(
 ) anyerror!FileSummary {
     var sw = timing.Stopwatch.start();
     if (zhyd.run.detectFormat(input_path) == .mmcif) {
-        var entries = zhyd.mmcif.parseModels(allocator, source, options.model_filter) catch |err| {
+        var doc = zhyd.cif.readString(allocator, source) catch |err| {
+            failure.* = .{ .stage = .parse, .err = err };
+            return err;
+        };
+        defer doc.deinit();
+        if (doc.blocks.items.len == 0) {
+            failure.* = .{ .stage = .parse, .err = error.NoBlocks };
+            return error.NoBlocks;
+        }
+        const block = &doc.blocks.items[0];
+        var entries = zhyd.mmcif.parseModelsFromBlock(allocator, block, options.model_filter) catch |err| {
             failure.* = .{ .stage = .parse, .err = err };
             return err;
         };
         defer {
             for (entries.items) |*entry| entry.model.deinit();
             entries.deinit(allocator);
+        }
+        for (entries.items) |*entry| {
+            var atom_lookup = zhyd.mmcif.buildAtomLookupForRange(allocator, block, entry.cif_row_start, entry.cif_row_end) catch |err| {
+                failure.* = .{ .stage = .parse, .err = err };
+                return err;
+            };
+            defer atom_lookup.deinit();
+            zhyd.mmcif.parseStructConn(&entry.model, block, &atom_lookup) catch |err| {
+                failure.* = .{ .stage = .parse, .err = err };
+                return err;
+            };
         }
         sw.lapInto(times, .parse);
         return predictEntries(allocator, entries.items, input_path, output_path, options, failure, times, &sw);

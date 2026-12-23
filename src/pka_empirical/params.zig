@@ -540,6 +540,7 @@ test "parameter overrides: explicit keys, required version" {
 /// elements that are not treated as free ions.
 pub fn metalCharge(element: AtomType) ?f64 {
     return switch (element) {
+        .F, .Cl, .Br, .I => -1.0,
         .Li, .Na, .K, .Rb, .Cs, .Ag => 1.0,
         .Mg, .Ca, .Sr, .Ba, .Mn, .Co, .Ni, .Cu, .Zn, .Cd, .Hg, .Pb => 2.0,
         .Fe => 3.0,

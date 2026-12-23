@@ -301,7 +301,7 @@ fn getOverrideAnnotation(comp_id: []const u8, atom_name: [4]u8, state: protonati
         if (nameEql(&atom_name, &n("OD1 "))) {
             return switch (state.asp) {
                 .deprotonated => .{ .atom_type = .O, .flags = NEG_A },
-                .atom1, .protonated => .{ .atom_type = .O, .flags = D },
+                .atom1, .protonated => .{ .atom_type = .O, .flags = DA },
                 .atom2 => .{ .atom_type = .O, .flags = A },
             };
         }
@@ -309,7 +309,7 @@ fn getOverrideAnnotation(comp_id: []const u8, atom_name: [4]u8, state: protonati
             return switch (state.asp) {
                 .deprotonated => .{ .atom_type = .O, .flags = NEG_A },
                 .atom1, .protonated => .{ .atom_type = .O, .flags = A },
-                .atom2 => .{ .atom_type = .O, .flags = D },
+                .atom2 => .{ .atom_type = .O, .flags = DA },
             };
         }
     }
@@ -318,7 +318,7 @@ fn getOverrideAnnotation(comp_id: []const u8, atom_name: [4]u8, state: protonati
         if (nameEql(&atom_name, &n("OE1 "))) {
             return switch (state.glu) {
                 .deprotonated => .{ .atom_type = .O, .flags = NEG_A },
-                .atom1, .protonated => .{ .atom_type = .O, .flags = D },
+                .atom1, .protonated => .{ .atom_type = .O, .flags = DA },
                 .atom2 => .{ .atom_type = .O, .flags = A },
             };
         }
@@ -326,7 +326,7 @@ fn getOverrideAnnotation(comp_id: []const u8, atom_name: [4]u8, state: protonati
             return switch (state.glu) {
                 .deprotonated => .{ .atom_type = .O, .flags = NEG_A },
                 .atom1, .protonated => .{ .atom_type = .O, .flags = A },
-                .atom2 => .{ .atom_type = .O, .flags = D },
+                .atom2 => .{ .atom_type = .O, .flags = DA },
             };
         }
     }
@@ -334,7 +334,7 @@ fn getOverrideAnnotation(comp_id: []const u8, atom_name: [4]u8, state: protonati
     if (std.mem.eql(u8, comp_id, "LYS") and state == .lys and nameEql(&atom_name, &n(" NZ "))) {
         return switch (state.lys) {
             .charged => .{ .atom_type = .N, .flags = POS_D },
-            .neutral => .{ .atom_type = .N, .flags = D },
+            .neutral => .{ .atom_type = .Nacc, .flags = DA },
         };
     }
 

@@ -187,7 +187,7 @@ fn isStandardPolymerName(comp: []const u8) bool {
 }
 
 pub fn isAtomRecord(res: model_mod.Residue) bool {
-    return res.entity_type == .polymer and isStandardPolymerName(res.compIdSlice());
+    return (res.entity_type == .polymer or res.entity_type == .unknown) and isStandardPolymerName(res.compIdSlice());
 }
 
 /// Standard amino acids plus UNK (an ATOM-record residue the oracle treats
@@ -412,6 +412,11 @@ const Builder = struct {
         const o = self.find(residue_idx, "O") orelse return;
         const ca = self.find(residue_idx, "CA") orelse return;
         if (!self.bonded(c, o)) return;
+        // Skip capped C-termini (e.g. NH2/NME): if C is already bonded to a 3rd
+        // heavy atom besides CA and O, it is an amide carbon, not a missing OXT.
+        for (self.conf.neighbours(c)) |nb| {
+            if (nb != ca and nb != o and self.conf.atoms.items[nb].isHeavy()) return;
+        }
         const heavy = self.conf.atoms.items[c];
         const v: u32 = @intCast(self.conf.atoms.items.len);
         try self.conf.atoms.append(self.allocator, .{
@@ -756,13 +761,16 @@ fn markTermini(mdl: *const Model, out: []Termini, breaks: bool) void {
     @memset(out, .{});
     for (mdl.chains.items) |chain| {
         if (chain.residue_end <= chain.residue_start) continue;
+        // Keep residue_start as the N-terminus candidate so N-terminal caps (e.g. ACE)
+        // absorb the N-terminal slot instead of shifting it to residue_start + 1 (Q4).
         out[chain.residue_start].n = true;
         var last: ?u32 = null;
         var ri = chain.residue_start;
         while (ri < chain.residue_end) : (ri += 1) {
             const res = mdl.residues.items[ri];
-            if (res.entity_type == .polymer) last = ri;
-            if (breaks and ri > chain.residue_start and res.is_chain_break_before) {
+            const is_poly = res.entity_type == .polymer or (res.entity_type == .unknown and isStandardPolymerName(res.compIdSlice()));
+            if (is_poly) last = ri;
+            if (breaks and ri > chain.residue_start and is_poly and res.is_chain_break_before) {
                 out[ri].n = true;
                 out[ri - 1].c = true;
             }
@@ -1238,4 +1246,44 @@ test "Q8: insertion-code variants stay present in later conformations" {
         defer conf_b.deinit();
         try testing.expectEqual(q8, findGroup(&conf_b, .coo) != null);
     }
+}
+
+test "unknown entity_type standard amino acids still produce pKa sites" {
+    const asp = [_]AtomSpec{
+        .{ .name = "N", .element = .N, .x = -1.4, .y = 0 },
+        .{ .name = "CA", .element = .C, .x = 0, .y = 0 },
+        .{ .name = "C", .element = .C, .x = 1.5, .y = 0 },
+        .{ .name = "O", .element = .O, .x = 2.2, .y = 1.0 },
+        .{ .name = "CB", .element = .C, .x = 0, .y = -1.5 },
+        .{ .name = "CG", .element = .C, .x = 0, .y = -3.0 },
+        .{ .name = "OD1", .element = .O, .x = 1.0, .y = -3.6 },
+        .{ .name = "OD2", .element = .O, .x = -1.0, .y = -3.6 },
+    };
+    var mdl = try specModel(&.{
+        .{ .comp = "ASP", .num = 1, .entity = .unknown, .atoms = &asp },
+    }, &.{1});
+    defer mdl.deinit();
+    var conf = try build(testing.allocator, &mdl, null, null, .{});
+    defer conf.deinit();
+    try testing.expect(findGroup(&conf, .coo) != null);
+}
+
+test "Q3 skips virtual OXT when C-terminus is covalently capped" {
+    const ala = [_]AtomSpec{
+        .{ .name = "N", .element = .N, .x = -1.4, .y = 0 },
+        .{ .name = "CA", .element = .C, .x = 0, .y = 0 },
+        .{ .name = "C", .element = .C, .x = 1.5, .y = 0 },
+        .{ .name = "O", .element = .O, .x = 2.1, .y = 1.05 },
+    };
+    const cap = [_]AtomSpec{
+        .{ .name = "N", .element = .N, .x = 2.15, .y = -1.15 }, // 1.32 A from C
+    };
+    var mdl = try specModel(&.{
+        .{ .comp = "ALA", .num = 1, .atoms = &ala },
+        .{ .comp = "NH2", .num = 2, .entity = .non_polymer, .atoms = &cap },
+    }, &.{2});
+    defer mdl.deinit();
+    var conf = try build(testing.allocator, &mdl, null, null, .{ .fixes = .{ .q3 = true } });
+    defer conf.deinit();
+    try testing.expect(findGroup(&conf, .coo) == null);
 }
