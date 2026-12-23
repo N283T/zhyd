@@ -69,6 +69,16 @@ pub const FileSummary = struct {
     n_sites: u32 = 0,
 };
 
+pub const BufferResult = struct {
+    json: []u8,
+    summary: FileSummary,
+};
+
+const ReportSink = union(enum) {
+    file: ?[]const u8,
+    buffer: *[]u8,
+};
+
 /// Read the input structure (gzip-aware). The caller frees the result.
 pub fn readInput(allocator: Allocator, path: []const u8) ![]const u8 {
     return zhyd.run.readFile(allocator, path);
@@ -86,8 +96,66 @@ pub fn processSource(
     failure: *Failure,
     times: *timing.StageTimes,
 ) anyerror!FileSummary {
+    return processSourceInternal(
+        allocator,
+        source,
+        input_path,
+        zhyd.run.detectFormat(input_path),
+        .{ .file = output_path },
+        options,
+        failure,
+        times,
+    );
+}
+
+/// Predict and return the JSON report in memory for an already-read input
+/// (plain or gzipped). Caller frees `result.json`.
+pub fn processSourceToBuffer(
+    allocator: Allocator,
+    raw_source: []const u8,
+    input_name: []const u8,
+    format: zhyd.run.InputFormat,
+    options: *const Options,
+    failure: *Failure,
+    times: *timing.StageTimes,
+) anyerror!BufferResult {
+    const decompressed: ?[]u8 = if (zhyd.gzip.isGzip(raw_source))
+        zhyd.gzip.decompressSlice(allocator, raw_source) catch |err| {
+            failure.* = .{ .stage = .read, .err = err };
+            return err;
+        }
+    else
+        null;
+    defer if (decompressed) |buf| allocator.free(buf);
+    const source = decompressed orelse raw_source;
+
+    var json: []u8 = &.{};
+    errdefer if (json.len > 0) allocator.free(json);
+    const summary = try processSourceInternal(
+        allocator,
+        source,
+        input_name,
+        format,
+        .{ .buffer = &json },
+        options,
+        failure,
+        times,
+    );
+    return .{ .json = json, .summary = summary };
+}
+
+fn processSourceInternal(
+    allocator: Allocator,
+    source: []const u8,
+    input_path: []const u8,
+    format: zhyd.run.InputFormat,
+    sink: ReportSink,
+    options: *const Options,
+    failure: *Failure,
+    times: *timing.StageTimes,
+) anyerror!FileSummary {
     var sw = timing.Stopwatch.start();
-    if (zhyd.run.detectFormat(input_path) == .mmcif) {
+    if (format == .mmcif) {
         var doc = zhyd.cif.readString(allocator, source) catch |err| {
             failure.* = .{ .stage = .parse, .err = err };
             return err;
@@ -118,7 +186,7 @@ pub fn processSource(
             };
         }
         sw.lapInto(times, .parse);
-        return predictEntries(allocator, entries.items, input_path, output_path, options, failure, times, &sw);
+        return predictEntries(allocator, entries.items, input_path, sink, options, failure, times, &sw);
     } else {
         var parsed = zhyd.pdb.parseAll(allocator, source, options.model_filter) catch |err| {
             failure.* = .{ .stage = .parse, .err = err };
@@ -126,7 +194,7 @@ pub fn processSource(
         };
         defer parsed.deinit(allocator);
         sw.lapInto(times, .parse);
-        return predictEntries(allocator, parsed.entries.items, input_path, output_path, options, failure, times, &sw);
+        return predictEntries(allocator, parsed.entries.items, input_path, sink, options, failure, times, &sw);
     }
 }
 
@@ -153,7 +221,7 @@ fn predictEntries(
     allocator: Allocator,
     entries: anytype,
     input_path: []const u8,
-    output_path: ?[]const u8,
+    sink: ReportSink,
     options: *const Options,
     failure: *Failure,
     times: *timing.StageTimes,
@@ -188,10 +256,26 @@ fn predictEntries(
         summary.n_sites += @intCast(predictions[i].sites.len);
         reports[i] = .{ .model_num = entry.model_num, .model = &entry.model, .prediction = &predictions[i] };
     }
-    writeReport(output_path, input_path, reports) catch |err| {
-        failure.* = .{ .stage = .write, .err = err };
-        return err;
-    };
+    switch (sink) {
+        .file => |output_path| {
+            writeReport(output_path, input_path, reports) catch |err| {
+                failure.* = .{ .stage = .write, .err = err };
+                return err;
+            };
+        },
+        .buffer => |out_slot| {
+            var out_alloc: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out_alloc.deinit();
+            zhyd.writer.protonation_json.writePredictionReport(&out_alloc.writer, input_path, reports) catch |err| {
+                failure.* = .{ .stage = .write, .err = err };
+                return err;
+            };
+            out_slot.* = out_alloc.toOwnedSlice() catch |err| {
+                failure.* = .{ .stage = .write, .err = err };
+                return err;
+            };
+        },
+    }
     sw.lapInto(times, .write);
     return summary;
 }

@@ -63,6 +63,28 @@ pub const ProcessResult = struct {
     }
 };
 
+pub const BufferOutput = struct {
+    output: []u8,
+    state_json: ?[]u8 = null,
+    log_json: ?[]u8 = null,
+    result: ProcessResult,
+
+    pub fn deinit(self: *BufferOutput, allocator: Allocator) void {
+        allocator.free(self.output);
+        if (self.state_json) |s| allocator.free(s);
+        if (self.log_json) |s| allocator.free(s);
+    }
+};
+
+const OutputSink = union(enum) {
+    file,
+    buffer: struct {
+        out: *[]u8,
+        state_json: ?*?[]u8,
+        log_json: ?*?[]u8,
+    },
+};
+
 pub const InputFormat = enum {
     mmcif,
     pdb,
@@ -150,6 +172,7 @@ fn processModelShared(
     mover_snapshots: *std.ArrayListUnmanaged(zhyd.writer.json_writer.MoverSnapshot),
     result: *ProcessResult,
     config: ProcessConfig,
+    capture_movers: bool,
     sw: *Stopwatch,
     /// Receives this model's pKa-derived overrides under `config.ph`; the
     /// caller owns them (they feed the state report).
@@ -251,7 +274,7 @@ fn processModelShared(
         }
 
         // Capture mover snapshots for JSON log before movers are freed
-        if (config.json_path != null) {
+        if (capture_movers) {
             try mover_snapshots.ensureUnusedCapacity(allocator, movers.len);
             for (movers) |m| {
                 mover_snapshots.appendAssumeCapacity(
@@ -307,15 +330,64 @@ pub fn processFile(allocator: Allocator, config: ProcessConfig) !ProcessResult {
     sw.lapInto(&read_times, .read);
 
     var result = try switch (config.format) {
-        .mmcif => processFileMmcif(allocator, config, source, &sw),
-        .pdb => processFilePdb(allocator, config, source, &sw),
+        .mmcif => processFileMmcif(allocator, config, source, &sw, .file),
+        .pdb => processFilePdb(allocator, config, source, &sw, .file),
     };
     result.timing.merge(read_times);
     return result;
 }
 
+/// Process an in-memory structure (mmCIF or PDB, plain or gzipped) and return
+/// the formatted output buffer instead of writing to disk.
+pub fn processSourceToBuffer(
+    allocator: Allocator,
+    config: ProcessConfig,
+    raw_source: []const u8,
+    want_state_json: bool,
+    want_log_json: bool,
+) !BufferOutput {
+    var sw = Stopwatch.start();
+    const decompressed: ?[]u8 = if (zhyd.gzip.isGzip(raw_source))
+        try zhyd.gzip.decompressSlice(allocator, raw_source)
+    else
+        null;
+    defer if (decompressed) |buf| allocator.free(buf);
+    const source = decompressed orelse raw_source;
+
+    var read_times = StageTimes{};
+    sw.lapInto(&read_times, .read);
+
+    var out_bytes: []u8 = &.{};
+    errdefer if (out_bytes.len > 0) allocator.free(out_bytes);
+    var state_bytes: ?[]u8 = null;
+    errdefer if (state_bytes) |s| allocator.free(s);
+    var log_bytes: ?[]u8 = null;
+    errdefer if (log_bytes) |s| allocator.free(s);
+
+    const sink: OutputSink = .{ .buffer = .{
+        .out = &out_bytes,
+        .state_json = if (want_state_json) &state_bytes else null,
+        .log_json = if (want_log_json) &log_bytes else null,
+    } };
+
+    var result = try switch (config.format) {
+        .mmcif => processFileMmcif(allocator, config, source, &sw, sink),
+        .pdb => processFilePdb(allocator, config, source, &sw, sink),
+    };
+    result.timing.merge(read_times);
+    if (out_bytes.len == 0) {
+        out_bytes = try allocator.alloc(u8, 0);
+    }
+    return .{
+        .output = out_bytes,
+        .state_json = state_bytes,
+        .log_json = log_bytes,
+        .result = result,
+    };
+}
+
 /// mmCIF pipeline: supports multi-model processing.
-fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const u8, stopwatch: *Stopwatch) !ProcessResult {
+fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const u8, stopwatch: *Stopwatch, sink: OutputSink) !ProcessResult {
     // 2. Parse CIF document (for preserving non-atom_site categories in output)
     var doc = try zhyd.cif.readString(allocator, source);
     defer doc.deinit();
@@ -427,6 +499,10 @@ fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const
         zhyd.mmcif.flagLeavingAtoms(mdl, if (inline_dict) |*d| d else null, config.dict);
         stopwatch.lapInto(&result.timing, .parse);
 
+        const want_movers = config.json_path != null or switch (sink) {
+            .file => false,
+            .buffer => |b| b.log_json != null,
+        };
         // Shared per-model pipeline: chemistry → place → movers/opt → markAbsent → validate → snapshot
         try processModelShared(
             allocator,
@@ -439,6 +515,7 @@ fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const
             &mover_snapshots,
             &result,
             config,
+            want_movers,
             stopwatch,
             &ph_states[model_i],
         );
@@ -452,65 +529,113 @@ fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const
         }
     }
 
-    // 9. Write output (all models into one file)
-    const io = defaultIo();
-    var out_buf: [64 * 1024]u8 = undefined;
-    if (config.output_path) |out_path| {
-        if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
-            var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
-            errdefer gw.deinit();
-            try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(gw.writer(), entries.items, &doc, config.bond_policy);
-            try gw.close();
-        } else {
-            const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
-            defer file.close(io);
-            var fw = file.writer(io, &out_buf);
-            try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(&fw.interface, entries.items, &doc, config.bond_policy);
-            try fw.interface.flush();
-        }
-    } else {
-        const stdout = std.Io.File.stdout();
-        var sw = stdout.writer(io, &out_buf);
-        try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(&sw.interface, entries.items, &doc, config.bond_policy);
-        try sw.interface.flush();
-    }
+    // 9. Write output (all models into one file or memory buffer)
+    switch (sink) {
+        .file => {
+            const io = defaultIo();
+            var out_buf: [64 * 1024]u8 = undefined;
+            if (config.output_path) |out_path| {
+                if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
+                    var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
+                    errdefer gw.deinit();
+                    try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(gw.writer(), entries.items, &doc, config.bond_policy);
+                    try gw.close();
+                } else {
+                    const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+                    defer file.close(io);
+                    var fw = file.writer(io, &out_buf);
+                    try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(&fw.interface, entries.items, &doc, config.bond_policy);
+                    try fw.interface.flush();
+                }
+            } else {
+                const stdout = std.Io.File.stdout();
+                var sw = stdout.writer(io, &out_buf);
+                try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(&sw.interface, entries.items, &doc, config.bond_policy);
+                try sw.interface.flush();
+            }
 
-    // 10. Write JSON log (optional, all models)
-    if (config.json_path) |json_path| {
-        var json_buf: [4096]u8 = undefined;
-        const file = try std.Io.Dir.cwd().createFile(io, json_path, .{});
-        defer file.close(io);
-        var jw = file.writer(io, &json_buf);
-        var total_added: u32 = 0;
-        for (entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
-        try zhyd.writer.json_writer.writeMultiModelLog(
-            &jw.interface,
-            config.json_version,
-            config.input_path,
-            total_added,
-            config.bond_policy,
-            mover_snapshots.items,
-        );
-        try jw.interface.flush();
-    }
+            // 10. Write JSON log (optional, all models)
+            if (config.json_path) |json_path| {
+                var json_buf: [4096]u8 = undefined;
+                const file = try std.Io.Dir.cwd().createFile(io, json_path, .{});
+                defer file.close(io);
+                var jw = file.writer(io, &json_buf);
+                var total_added: u32 = 0;
+                for (entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
+                try zhyd.writer.json_writer.writeMultiModelLog(
+                    &jw.interface,
+                    config.json_version,
+                    config.input_path,
+                    total_added,
+                    config.bond_policy,
+                    mover_snapshots.items,
+                );
+                try jw.interface.flush();
+            }
 
-    if (config.state_json_path) |state_path| {
-        const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, entries.items.len);
-        defer allocator.free(reports);
-        for (entries.items, 0..) |*entry, i| reports[i] = .{
-            .model_num = entry.model_num,
-            .model = &entry.model,
-            .overrides = if (ph_states[i]) |*ov| ov else null,
-        };
-        try writeStateReportFile(
-            state_path,
-            config.input_path,
-            config.output_path,
-            phParameterVersion(config),
-            reports,
-            if (protonation_overrides) |*ov| ov else null,
-            config.nterm_mode,
-        );
+            if (config.state_json_path) |state_path| {
+                const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, entries.items.len);
+                defer allocator.free(reports);
+                for (entries.items, 0..) |*entry, i| reports[i] = .{
+                    .model_num = entry.model_num,
+                    .model = &entry.model,
+                    .overrides = if (ph_states[i]) |*ov| ov else null,
+                };
+                try writeStateReportFile(
+                    state_path,
+                    config.input_path,
+                    config.output_path,
+                    phParameterVersion(config),
+                    reports,
+                    if (protonation_overrides) |*ov| ov else null,
+                    config.nterm_mode,
+                );
+            }
+        },
+        .buffer => |buf_sink| {
+            var out_alloc: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out_alloc.deinit();
+            try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(&out_alloc.writer, entries.items, &doc, config.bond_policy);
+            buf_sink.out.* = try out_alloc.toOwnedSlice();
+
+            if (buf_sink.log_json) |log_slot| {
+                var log_alloc: std.Io.Writer.Allocating = .init(allocator);
+                errdefer log_alloc.deinit();
+                var total_added: u32 = 0;
+                for (entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
+                try zhyd.writer.json_writer.writeMultiModelLog(
+                    &log_alloc.writer,
+                    config.json_version,
+                    config.input_path,
+                    total_added,
+                    config.bond_policy,
+                    mover_snapshots.items,
+                );
+                log_slot.* = try log_alloc.toOwnedSlice();
+            }
+
+            if (buf_sink.state_json) |state_slot| {
+                const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, entries.items.len);
+                defer allocator.free(reports);
+                for (entries.items, 0..) |*entry, i| reports[i] = .{
+                    .model_num = entry.model_num,
+                    .model = &entry.model,
+                    .overrides = if (ph_states[i]) |*ov| ov else null,
+                };
+                var state_alloc: std.Io.Writer.Allocating = .init(allocator);
+                errdefer state_alloc.deinit();
+                try zhyd.writer.protonation_json.writeStateReport(
+                    &state_alloc.writer,
+                    config.input_path,
+                    config.output_path,
+                    phParameterVersion(config),
+                    reports,
+                    if (protonation_overrides) |*ov| ov else null,
+                    config.nterm_mode,
+                );
+                state_slot.* = try state_alloc.toOwnedSlice();
+            }
+        },
     }
     stopwatch.lapInto(&result.timing, .write);
 
@@ -518,7 +643,7 @@ fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const
 }
 
 /// PDB pipeline: supports multi-model processing.
-fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u8, stopwatch: *Stopwatch) !ProcessResult {
+fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u8, stopwatch: *Stopwatch, sink: OutputSink) !ProcessResult {
     var pdb_result = try zhyd.pdb.parseAll(allocator, source, config.model_filter);
     defer pdb_result.deinit(allocator);
     var parse_times = StageTimes{};
@@ -590,6 +715,10 @@ fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u
         }
         stopwatch.lapInto(&result.timing, .parse);
 
+        const want_movers = config.json_path != null or switch (sink) {
+            .file => false,
+            .buffer => |b| b.log_json != null,
+        };
         // Shared per-model pipeline: chemistry → place → movers/opt → markAbsent → validate → snapshot
         try processModelShared(
             allocator,
@@ -602,6 +731,7 @@ fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u
             &mover_snapshots,
             &result,
             config,
+            want_movers,
             stopwatch,
             &ph_states[model_i],
         );
@@ -612,63 +742,111 @@ fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u
     }
 
     // Write output
-    const io = defaultIo();
-    var out_buf: [64 * 1024]u8 = undefined;
-    if (config.output_path) |out_path| {
-        if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
-            var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
-            errdefer gw.deinit();
-            try zhyd.writer.pdb_writer.writeMultiModel(gw.writer(), pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
-            try gw.close();
-        } else {
-            const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
-            defer file.close(io);
-            var fw = file.writer(io, &out_buf);
-            try zhyd.writer.pdb_writer.writeMultiModel(&fw.interface, pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
-            try fw.interface.flush();
-        }
-    } else {
-        const stdout = std.Io.File.stdout();
-        var sw = stdout.writer(io, &out_buf);
-        try zhyd.writer.pdb_writer.writeMultiModel(&sw.interface, pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
-        try sw.interface.flush();
-    }
+    switch (sink) {
+        .file => {
+            const io = defaultIo();
+            var out_buf: [64 * 1024]u8 = undefined;
+            if (config.output_path) |out_path| {
+                if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
+                    var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
+                    errdefer gw.deinit();
+                    try zhyd.writer.pdb_writer.writeMultiModel(gw.writer(), pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
+                    try gw.close();
+                } else {
+                    const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+                    defer file.close(io);
+                    var fw = file.writer(io, &out_buf);
+                    try zhyd.writer.pdb_writer.writeMultiModel(&fw.interface, pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
+                    try fw.interface.flush();
+                }
+            } else {
+                const stdout = std.Io.File.stdout();
+                var sw = stdout.writer(io, &out_buf);
+                try zhyd.writer.pdb_writer.writeMultiModel(&sw.interface, pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
+                try sw.interface.flush();
+            }
 
-    if (config.json_path) |json_path| {
-        var json_buf: [4096]u8 = undefined;
-        const file = try std.Io.Dir.cwd().createFile(io, json_path, .{});
-        defer file.close(io);
-        var jw = file.writer(io, &json_buf);
-        var total_added: u32 = 0;
-        for (pdb_result.entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
-        try zhyd.writer.json_writer.writeMultiModelLog(
-            &jw.interface,
-            config.json_version,
-            config.input_path,
-            total_added,
-            config.bond_policy,
-            mover_snapshots.items,
-        );
-        try jw.interface.flush();
-    }
+            if (config.json_path) |json_path| {
+                var json_buf: [4096]u8 = undefined;
+                const file = try std.Io.Dir.cwd().createFile(io, json_path, .{});
+                defer file.close(io);
+                var jw = file.writer(io, &json_buf);
+                var total_added: u32 = 0;
+                for (pdb_result.entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
+                try zhyd.writer.json_writer.writeMultiModelLog(
+                    &jw.interface,
+                    config.json_version,
+                    config.input_path,
+                    total_added,
+                    config.bond_policy,
+                    mover_snapshots.items,
+                );
+                try jw.interface.flush();
+            }
 
-    if (config.state_json_path) |state_path| {
-        const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, pdb_result.entries.items.len);
-        defer allocator.free(reports);
-        for (pdb_result.entries.items, 0..) |*entry, i| reports[i] = .{
-            .model_num = entry.model_num,
-            .model = &entry.model,
-            .overrides = if (ph_states[i]) |*ov| ov else null,
-        };
-        try writeStateReportFile(
-            state_path,
-            config.input_path,
-            config.output_path,
-            phParameterVersion(config),
-            reports,
-            if (protonation_overrides) |*ov| ov else null,
-            config.nterm_mode,
-        );
+            if (config.state_json_path) |state_path| {
+                const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, pdb_result.entries.items.len);
+                defer allocator.free(reports);
+                for (pdb_result.entries.items, 0..) |*entry, i| reports[i] = .{
+                    .model_num = entry.model_num,
+                    .model = &entry.model,
+                    .overrides = if (ph_states[i]) |*ov| ov else null,
+                };
+                try writeStateReportFile(
+                    state_path,
+                    config.input_path,
+                    config.output_path,
+                    phParameterVersion(config),
+                    reports,
+                    if (protonation_overrides) |*ov| ov else null,
+                    config.nterm_mode,
+                );
+            }
+        },
+        .buffer => |buf_sink| {
+            var out_alloc: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out_alloc.deinit();
+            try zhyd.writer.pdb_writer.writeMultiModel(&out_alloc.writer, pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
+            buf_sink.out.* = try out_alloc.toOwnedSlice();
+
+            if (buf_sink.log_json) |log_slot| {
+                var log_alloc: std.Io.Writer.Allocating = .init(allocator);
+                errdefer log_alloc.deinit();
+                var total_added: u32 = 0;
+                for (pdb_result.entries.items) |entry| total_added += countAddedHydrogens(&entry.model);
+                try zhyd.writer.json_writer.writeMultiModelLog(
+                    &log_alloc.writer,
+                    config.json_version,
+                    config.input_path,
+                    total_added,
+                    config.bond_policy,
+                    mover_snapshots.items,
+                );
+                log_slot.* = try log_alloc.toOwnedSlice();
+            }
+
+            if (buf_sink.state_json) |state_slot| {
+                const reports = try allocator.alloc(zhyd.writer.protonation_json.StateReportModel, pdb_result.entries.items.len);
+                defer allocator.free(reports);
+                for (pdb_result.entries.items, 0..) |*entry, i| reports[i] = .{
+                    .model_num = entry.model_num,
+                    .model = &entry.model,
+                    .overrides = if (ph_states[i]) |*ov| ov else null,
+                };
+                var state_alloc: std.Io.Writer.Allocating = .init(allocator);
+                errdefer state_alloc.deinit();
+                try zhyd.writer.protonation_json.writeStateReport(
+                    &state_alloc.writer,
+                    config.input_path,
+                    config.output_path,
+                    phParameterVersion(config),
+                    reports,
+                    if (protonation_overrides) |*ov| ov else null,
+                    config.nterm_mode,
+                );
+                state_slot.* = try state_alloc.toOwnedSlice();
+            }
+        },
     }
     stopwatch.lapInto(&result.timing, .write);
 
