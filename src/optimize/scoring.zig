@@ -26,6 +26,8 @@ pub const ScoreContext = struct {
     static_flags: []element.AtomFlags,
     /// Altloc for static atoms (parallel to static_positions).
     static_altlocs: []u8,
+    /// Maximum VDW radius among static atoms (for tight per-atom query radii).
+    max_static_radius: f32,
     /// Mean position of each mover's atoms across all its orientations.
     mover_centroids: []math_mod.Vec3(f32),
     /// Bounding radius of each mover: max distance from centroid to any orientation position.
@@ -107,6 +109,7 @@ pub fn buildScoreContext(
     errdefer allocator.free(static_altlocs);
 
     var out_i: usize = 0;
+    var max_static_radius: f32 = 0.0;
     for (atoms, 0..) |a, i| {
         if (moved_atoms[i]) continue;
         static_positions[out_i] = a.pos;
@@ -114,6 +117,7 @@ pub fn buildScoreContext(
         static_radii[out_i] = a.vdw_radius;
         static_flags[out_i] = a.flags;
         static_altlocs[out_i] = a.altloc;
+        if (a.vdw_radius > max_static_radius) max_static_radius = a.vdw_radius;
         out_i += 1;
     }
 
@@ -130,9 +134,9 @@ pub fn buildScoreContext(
         }
     }
 
-    // CellList may fail with GridTooLarge for very spread-out structures;
-    // fall back to null (pairwise scoring only) rather than aborting.
-    var cell_list: ?CellList = CellList.init(allocator, static_positions, 5.0) catch |err| blk: {
+    // CellList with 3.5 A cells (matches typical H interaction reach ~3.4 A so
+    // H queries scan 27 small cells instead of huge 5 A cells).
+    var cell_list: ?CellList = CellList.init(allocator, static_positions, 3.5) catch |err| blk: {
         switch (err) {
             error.GridTooLarge, error.NonFiniteCoordinate => {
                 std.log.warn("CellList init failed ({s}) for static atoms; falling back to pairwise scoring", .{@errorName(err)});
@@ -142,6 +146,41 @@ pub fn buildScoreContext(
         }
     };
     errdefer if (cell_list) |*cl| cl.deinit();
+
+    // Reorder static SoA arrays into cell-contiguous order so direct cell scans
+    // read sequential memory with zero scratch-buffer overhead or indirect gathers.
+    if (cell_list) |*cl| {
+        const order = cl.atom_indices;
+        const pos_sorted = try allocator.alloc(math_mod.Vec3(f32), static_count);
+        errdefer allocator.free(pos_sorted);
+        const idx_sorted = try allocator.alloc(u32, static_count);
+        errdefer allocator.free(idx_sorted);
+        const rad_sorted = try allocator.alloc(f32, static_count);
+        errdefer allocator.free(rad_sorted);
+        const flg_sorted = try allocator.alloc(element.AtomFlags, static_count);
+        errdefer allocator.free(flg_sorted);
+        const alt_sorted = try allocator.alloc(u8, static_count);
+        errdefer allocator.free(alt_sorted);
+
+        for (order, 0..) |src, dst| {
+            pos_sorted[dst] = static_positions[src];
+            idx_sorted[dst] = static_atom_indices[src];
+            rad_sorted[dst] = static_radii[src];
+            flg_sorted[dst] = static_flags[src];
+            alt_sorted[dst] = static_altlocs[src];
+            order[dst] = @intCast(dst);
+        }
+        @memcpy(static_positions, pos_sorted);
+        @memcpy(static_atom_indices, idx_sorted);
+        @memcpy(static_radii, rad_sorted);
+        @memcpy(static_flags, flg_sorted);
+        @memcpy(static_altlocs, alt_sorted);
+        allocator.free(pos_sorted);
+        allocator.free(idx_sorted);
+        allocator.free(rad_sorted);
+        allocator.free(flg_sorted);
+        allocator.free(alt_sorted);
+    }
 
     // Compute centroid (mean position) and bounding radius for each mover.
     // Centroid is averaged over all orientation positions; bounding radius is the
@@ -193,6 +232,7 @@ pub fn buildScoreContext(
         .static_radii = static_radii,
         .static_flags = static_flags,
         .static_altlocs = static_altlocs,
+        .max_static_radius = max_static_radius,
         .mover_centroids = mover_centroids,
         .mover_radii = mover_radii,
         .mover_atom_radii = mover_atom_radii,
@@ -375,7 +415,11 @@ pub fn scoreMoverExcluding(
 ) f32 {
     var total: f32 = 0;
     const atoms = model.atoms.items;
-    const search_radius = score_search_radius;
+    const margin = 2.0 * scoring_params.probe_radius;
+    var pair_params = scoring_params;
+    pair_params.gap_scale = gap_scale;
+    _ = allocator;
+    _ = scratch;
 
     for (m.atom_indices, 0..) |ai, j| {
         if (ai == Mover.ABSENT_IDX) continue;
@@ -385,44 +429,76 @@ pub fn scoreMoverExcluding(
         const a_radius = score_ctx.mover_atom_radii[ai];
         const a_altloc = score_ctx.mover_atom_altlocs[ai];
         const a_flags = if (flags_override) |fo| fo[j] else atoms[ai].flags;
+        const excl = score_ctx.exclusions.of(ai);
 
-        // Static atoms: use spatial index when available, else brute-force scan.
-        // Use SoA arrays (static_radii/static_flags) to avoid loading full Atom structs.
+        // Static atoms: direct cell-contiguous scan with single distance computation
+        // and tight per-atom query radius (avoids scratch buffer and double distance eval).
         if (score_ctx.cell_list) |cl| {
-            scratch.clearRetainingCapacity();
-            cl.neighborsInRadius(a_pos, search_radius, scratch, allocator, score_ctx.static_positions) catch |err| {
-                std.log.warn("neighbor query failed for atom {d}: {s}; returning -inf", .{ ai, @errorName(err) });
-                return -std.math.inf(f32);
-            };
-            for (scratch.items) |static_idx| {
-                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.static_altlocs[static_idx])) continue;
-                if (score_ctx.exclusions.excludes(ai, score_ctx.static_atom_indices[static_idx])) continue;
-                total += scorePairSoA(
-                    a_pos,
-                    a_radius,
-                    a_flags,
-                    score_ctx.static_positions[static_idx],
-                    score_ctx.static_radii[static_idx],
-                    score_ctx.static_flags[static_idx],
-                    scoring_params,
-                    gap_scale,
-                );
+            if (cl.nx > 0 and std.math.isFinite(a_pos.x) and std.math.isFinite(a_pos.y) and std.math.isFinite(a_pos.z)) {
+                const eff_r = @min(score_search_radius, a_radius + score_ctx.max_static_radius + margin);
+                const cell_steps: i64 = @intFromFloat(@ceil(eff_r / cl.cell_size));
+                const qx_f = @floor((@as(f64, a_pos.x) - @as(f64, cl.x_min)) / @as(f64, cl.cell_size));
+                const qy_f = @floor((@as(f64, a_pos.y) - @as(f64, cl.y_min)) / @as(f64, cl.cell_size));
+                const qz_f = @floor((@as(f64, a_pos.z) - @as(f64, cl.z_min)) / @as(f64, cl.cell_size));
+                if (@abs(qx_f) <= 1.0e15 and @abs(qy_f) <= 1.0e15 and @abs(qz_f) <= 1.0e15) {
+                    const qcx: i64 = @intFromFloat(qx_f);
+                    const qcy: i64 = @intFromFloat(qy_f);
+                    const qcz: i64 = @intFromFloat(qz_f);
+                    const x0: i64 = @max(0, qcx - cell_steps);
+                    const x1: i64 = @min(@as(i64, @intCast(cl.nx)) - 1, qcx + cell_steps);
+                    const y0: i64 = @max(0, qcy - cell_steps);
+                    const y1: i64 = @min(@as(i64, @intCast(cl.ny)) - 1, qcy + cell_steps);
+                    const z0: i64 = @max(0, qcz - cell_steps);
+                    const z1: i64 = @min(@as(i64, @intCast(cl.nz)) - 1, qcz + cell_steps);
+                    if (x0 <= x1 and y0 <= y1 and z0 <= z1) {
+                        const stride_y: usize = @intCast(cl.nx);
+                        const stride_z: usize = stride_y * @as(usize, cl.ny);
+                        const x0_u: usize = @intCast(x0);
+                        const x1_u: usize = @intCast(x1);
+                        const s_pos = score_ctx.static_positions;
+                        const s_idx = score_ctx.static_atom_indices;
+                        const s_rad = score_ctx.static_radii;
+                        const s_flg = score_ctx.static_flags;
+                        const s_alt = score_ctx.static_altlocs;
+
+                        var cz = z0;
+                        while (cz <= z1) : (cz += 1) {
+                            const cz_off = @as(usize, @intCast(cz)) * stride_z;
+                            var cy = y0;
+                            while (cy <= y1) : (cy += 1) {
+                                const row_off = cz_off + @as(usize, @intCast(cy)) * stride_y;
+                                const start = cl.cell_offsets[row_off + x0_u];
+                                const end = cl.cell_offsets[row_off + x1_u + 1];
+                                for (start..end) |si| {
+                                    const diff = a_pos.sub(s_pos[si]);
+                                    const dist2 = diff.dot(diff);
+                                    const rb = s_rad[si];
+                                    const reach = a_radius + rb + margin;
+                                    if (dist2 >= reach * reach) continue;
+                                    if (!mover_mod.altlocCompatible(a_altloc, s_alt[si])) continue;
+                                    if (sliceContainsSorted(excl, s_idx[si])) continue;
+                                    const fb = s_flg[si];
+                                    const hb_cut = scorer_mod.hbCutoff(a_flags, fb, pair_params);
+                                    total += scorer_mod.pairDotScore(@sqrt(dist2), a_radius, rb, hb_cut, fb.hb_only_dummy, pair_params);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else {
             // Fallback: pairwise scan of all static atoms (no CellList available).
             for (0..score_ctx.static_atom_indices.len) |static_idx| {
+                const diff = a_pos.sub(score_ctx.static_positions[static_idx]);
+                const dist2 = diff.dot(diff);
+                const rb = score_ctx.static_radii[static_idx];
+                const reach = a_radius + rb + margin;
+                if (dist2 >= reach * reach) continue;
                 if (!mover_mod.altlocCompatible(a_altloc, score_ctx.static_altlocs[static_idx])) continue;
-                if (score_ctx.exclusions.excludes(ai, score_ctx.static_atom_indices[static_idx])) continue;
-                total += scorePairSoA(
-                    a_pos,
-                    a_radius,
-                    a_flags,
-                    score_ctx.static_positions[static_idx],
-                    score_ctx.static_radii[static_idx],
-                    score_ctx.static_flags[static_idx],
-                    scoring_params,
-                    gap_scale,
-                );
+                if (sliceContainsSorted(excl, score_ctx.static_atom_indices[static_idx])) continue;
+                const fb = score_ctx.static_flags[static_idx];
+                const hb_cut = scorer_mod.hbCutoff(a_flags, fb, pair_params);
+                total += scorer_mod.pairDotScore(@sqrt(dist2), a_radius, rb, hb_cut, fb.hb_only_dummy, pair_params);
             }
         }
 
@@ -431,23 +507,31 @@ pub fn scoreMoverExcluding(
             if (skip_movers) |skip| if (skip[other_idx]) continue;
             for (movers[other_idx].atom_indices) |oi| {
                 if (oi == Mover.ABSENT_IDX or oi == ai) continue;
-                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.mover_atom_altlocs[oi])) continue;
                 if (mover_mod.isAbsentPos(atoms[oi].pos)) continue;
-                if (score_ctx.exclusions.excludes(ai, oi)) continue;
-                total += scorePairSoA(
-                    a_pos,
-                    a_radius,
-                    a_flags,
-                    atoms[oi].pos,
-                    score_ctx.mover_atom_radii[oi],
-                    atoms[oi].flags,
-                    scoring_params,
-                    gap_scale,
-                );
+                const diff = a_pos.sub(atoms[oi].pos);
+                const dist2 = diff.dot(diff);
+                const rb = score_ctx.mover_atom_radii[oi];
+                const reach = a_radius + rb + margin;
+                if (dist2 >= reach * reach) continue;
+                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.mover_atom_altlocs[oi])) continue;
+                if (sliceContainsSorted(excl, oi)) continue;
+                const fb = atoms[oi].flags;
+                const hb_cut = scorer_mod.hbCutoff(a_flags, fb, pair_params);
+                total += scorer_mod.pairDotScore(@sqrt(dist2), a_radius, rb, hb_cut, fb.hb_only_dummy, pair_params);
             }
         }
     }
     return total;
+}
+
+inline fn sliceContainsSorted(sorted: []const u32, target: u32) bool {
+    // Exclusion lists are small (typically 3-15 entries); linear scan with early
+    // exit is branch-friendlier than binary search in the hot inner loop.
+    for (sorted) |v| {
+        if (v == target) return true;
+        if (v > target) return false;
+    }
+    return false;
 }
 
 /// Whether two movers can interact at all, using the same centroid early-exit

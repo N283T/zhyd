@@ -57,8 +57,8 @@ pub fn ThreadPool(comptime Context: type, comptime Result: type) type {
             if (n_threads == 0) return error.InvalidThreadCount;
 
             const cpu_count = try std.Thread.getCpuCount();
-            const actual_threads = @min(n_threads, cpu_count);
             const total_chunks = chunkCount(total_items, chunk_size);
+            const actual_threads = if (total_chunks == 0) 0 else @min(@min(n_threads, cpu_count), total_chunks);
 
             const threads = try allocator.alloc(std.Thread, actual_threads);
             errdefer allocator.free(threads);
