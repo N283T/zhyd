@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zhyd"
-version = "0.5.0"
+version = "0.6.0"
 description = "Fast hydrogen placement, H-orientation optimization, and pKa prediction powered by Zig"
 readme = "README.md"
 license = "MIT"
@@ -79,7 +79,7 @@ testpaths = ["tests"]
 [tool.cibuildwheel]
 build = ["cp311-*", "cp312-*", "cp313-*"]
 skip = ["*-win32", "*-win_arm64", "*-musllinux_*", "*_s390x", "*_ppc64le"]
-test-requires = ["pytest"]
+test-requires = ["pytest", "hatchling"]
 test-command = "pytest {project}/python/tests -q"
 
 [tool.cibuildwheel.linux]
@@ -96,3 +96,4 @@ MACOSX_DEPLOYMENT_TARGET = "11.0"
 
 [tool.cibuildwheel.windows]
 before-all = "zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3"
+repair-wheel-command = ""

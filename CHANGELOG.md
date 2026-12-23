@@ -7,10 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- **Python API and `libzhyd` C ABI shared library**: `build.zig` now builds
+  `libzhyd.{dylib,so,dll}` (`src/c_api.zig`), and `python/` provides the `zhyd`
+  CFFI package (`add_hydrogens`, `add_hydrogens_file`, `batch_add_hydrogens`,
+  `predict_pka`, reusable `ComponentDict`, `compile_dict`, bundled native CLI)
+  plus optional `gemmi`, `biotite`, and `biopython` integrations
+- In-memory pipeline helpers (`run.processSourceToBuffer`,
+  `pka_run.processSourceToBuffer`, `gzip.decompressSlice*`,
+  `batch.runWithResult`)
+- GitHub Actions CI (`ci.yml`) and multi-platform wheel / PyPI / CLI release
+  automation (`publish.yml`)
+
+### Changed
+- **Optimizer parallelism and performance**: restored intra-structure
+  parallelism over multi-mover cliques, singletons, and fine search via
+  `ThreadPool` with per-worker arenas; lowered `brute_force_limit` from
+  1,000,000 to 4,096; reordered static scorer arrays into a 3.5 Å
+  cell-contiguous SoA layout; replaced $O(R \cdot N)$ mover lookup with an
+  $O(N_H)$ CSR index; added LPT (largest-file-first) batch scheduling,
+  `splatByteAll` CIF writer padding, and faster CCD loop skipping (~1.5–2.5×
+  faster end-to-end on representative structures)
+- **pKa performance**: replaced $O(G \cdot N)$ desolvation scan with a
+  cell-sorted heavy-atom grid and sqrt-free $d^4$ distance evaluation, plus a
+  3D group grid and prefilters in the empirical engine (~1.9× faster)
+
 ### Fixed
-- The optional PROPKA engine (`-Dpropka=true`) now fetches zpropka from
-  GitHub by URL and hash (pinned commit) instead of a local `../zpropka`
-  checkout, so anyone can build it. The default build still fetches nothing.
+- **Optimizer correctness**: `his_flip` now moves `HD2`/`HE1` with ring flips
+  and uses `CG` for `HD1` geometry (~18° fix) while keeping 2-state `HIE`/`HID`
+  under `--no-flip`; carboxyl protonation uses syn tetrahedral geometry with
+  `donor+acceptor` flags; propagated `orientation.flags` into singletons and
+  fine search without mutating `model.atoms` during table construction; fixed
+  monovalent H bonding, absent mover H resolution, `altloc` compatibility
+  filtering, `pairDotScore` near-zero/engulfed edge cases, `CellList` overflow
+  guards, and numeric `0|1` HIP entries in `--fix`
+- **Placement, parsers & writers**: fixed nucleotide `H5'`/`H5''` prochirality,
+  `sugar_h2xr2` dihedrals (±120°), implicit phosphodiester `O3'`/`P` links
+  (eliminating spurious mid-chain `HO3'` on `PSU`/`OMG`), N-terminal `PRO`
+  mover hint, `PCA` lactam amide H, CCD/distance element and valence handling
+  (`Hg`/`Ho`/`Hf`/`He`, `CL`/`BR`/`SE`, `Si`, aromatic `.Har`, triple bonds,
+  phosphodiester deprotonation, benzene allene prevention), single-row CIF
+  `.pair` records, PDB v3 4-char H vs `HG` inference and `--strip-h`
+  `header_links` preservation, CIF quoting / formal charge handling, PDB
+  serial/resSeq wrapping, and thread-local `std.Io.Threaded` usage
+- **pKa & `--ph`**: handled `entity_type == .unknown` standard polymer residues
+  and `"H2O"`, fixed `HIS–AMD` sequence-order asymmetry, C-terminal cap virtual
+  atom guard, halogen ion charges (`F, Cl, Br, I => -1`), `_struct_conn`
+  loading in `zhyd pka`, exact `residue_idx` matching in `ph_states` (no
+  cross-chain override leakage), and neutral `LYS` `NZ` `nh2_rotator` + `DA`
+  flags
+- **Build & gzip**: verified CRC32/ISIZE trailers, streaming size caps, and
+  multi-member gzip support; fixed `SSBOND`/`LINK`, `hxr2_planar`,
+  `ABSENT_IDX`, phosphorus radius, and bond-length gating; fetched optional
+  `zpropka` (`-Dpropka=true`) by URL and hash instead of a local checkout
 
 ## [0.5.0] - 2026-11-26
 
