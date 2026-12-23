@@ -347,6 +347,9 @@ pub const JsonlStreamWriter = struct {
 
 const ParallelContext = struct {
     files: []const []const u8,
+    /// Processing order (indices into `files`), sorted largest-first (LPT) to
+    /// minimize tail-latency stragglers while keeping `results` in `files` order.
+    order: []const usize,
     input_dir: []const u8,
     output_dir: []const u8,
     config: *const BatchConfig,
@@ -358,9 +361,10 @@ const ParallelContext = struct {
     jsonl_stream: ?*JsonlStreamWriter,
 };
 
-/// Thread-pool work function: process files [start, end) (one file per chunk).
+/// Thread-pool work function: process files in LPT order [start, end).
 fn parallelWorker(ctx: *ParallelContext, start: usize, end: usize) void {
-    for (start..end) |file_idx| {
+    for (start..end) |pos| {
+        const file_idx = ctx.order[pos];
         const filename = ctx.files[file_idx];
 
         // Per-file arena bounds memory usage; owned strings are copied out.
@@ -440,8 +444,33 @@ fn runBatchParallel(
     @memset(file_results, FileResult{ .filename = &.{}, .status = .err });
     errdefer allocator.free(file_results);
 
+    // Longest-Processing-Time-first (LPT) scheduling: sort work indices by file
+    // size descending so large complexes start first and don't stall the tail.
+    const order = try allocator.alloc(usize, files.len);
+    defer allocator.free(order);
+    const sizes = try allocator.alloc(u64, files.len);
+    defer allocator.free(sizes);
+    {
+        const io = defaultIo();
+        var dir = std.Io.Dir.cwd().openDir(io, input_dir, .{}) catch null;
+        defer if (dir) |*d| d.close(io);
+        for (files, 0..) |fname, i| {
+            order[i] = i;
+            sizes[i] = if (dir) |d| blk: {
+                const st = d.statFile(io, fname, .{}) catch break :blk 0;
+                break :blk st.size;
+            } else 0;
+        }
+        std.mem.sort(usize, order, sizes, struct {
+            fn greater(sz: []const u64, a: usize, b: usize) bool {
+                return sz[a] > sz[b];
+            }
+        }.greater);
+    }
+
     var ctx = ParallelContext{
         .files = files,
+        .order = order,
         .input_dir = input_dir,
         .output_dir = output_dir,
         .config = config,

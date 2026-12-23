@@ -62,6 +62,50 @@ fn findPlanForH(comp_id: []const u8, h_name: []const u8) ?*const standard.Placem
 ///             residue_idx (added atoms live after all original atoms and carry
 ///             a residue_idx back-pointer).
 ///
+/// CSR index of added atoms grouped by residue_idx, avoiding O(N_movers * N_H)
+/// scans over `atoms[original_atom_count..]` during mover generation.
+const AddedByResidue = struct {
+    offsets: []u32,
+    indices: []u32,
+
+    fn build(allocator: std.mem.Allocator, mdl: *const Model) !AddedByResidue {
+        const n_res = mdl.residues.items.len;
+        const offsets = try allocator.alloc(u32, n_res + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+
+        const orig = mdl.original_atom_count;
+        const added = if (orig < mdl.atoms.items.len) mdl.atoms.items[orig..] else &[_]Atom{};
+        for (added) |a| {
+            if (a.residue_idx < n_res) offsets[a.residue_idx + 1] += 1;
+        }
+        for (0..n_res) |i| offsets[i + 1] += offsets[i];
+
+        const indices = try allocator.alloc(u32, offsets[n_res]);
+        errdefer allocator.free(indices);
+        const cursor = try allocator.alloc(u32, n_res);
+        defer allocator.free(cursor);
+        @memcpy(cursor, offsets[0..n_res]);
+
+        for (added, orig..) |a, ai| {
+            if (a.residue_idx < n_res) {
+                indices[cursor[a.residue_idx]] = @intCast(ai);
+                cursor[a.residue_idx] += 1;
+            }
+        }
+        return .{ .offsets = offsets, .indices = indices };
+    }
+
+    fn of(self: *const AddedByResidue, residue_idx: u32) []const u32 {
+        return self.indices[self.offsets[residue_idx]..self.offsets[residue_idx + 1]];
+    }
+
+    fn deinit(self: *AddedByResidue, allocator: std.mem.Allocator) void {
+        allocator.free(self.offsets);
+        allocator.free(self.indices);
+    }
+};
+
 /// Prefers an exact altloc match and falls back to blank altloc for shared atoms.
 fn findAtomIdx(
     atoms: []const Atom,
@@ -69,7 +113,7 @@ fn findAtomIdx(
     residue_idx: u32,
     name: []const u8,
     target_altloc: u8,
-    original_atom_count: u32,
+    added_by_res: *const AddedByResidue,
 ) ?u32 {
     var blank_match: ?u32 = null;
 
@@ -80,12 +124,12 @@ fn findAtomIdx(
         if (a.altloc == ' ' and blank_match == null) blank_match = @intCast(i);
     }
 
-    // Pass 2: added H atoms appended after all original atoms
-    for (atoms[original_atom_count..], original_atom_count..) |*a, i| {
-        if (a.residue_idx != residue_idx) continue;
+    // Pass 2: added H atoms for this residue via O(1) CSR slice
+    for (added_by_res.of(residue_idx)) |ai| {
+        const a = &atoms[ai];
         if (!std.mem.eql(u8, a.nameSlice(), name)) continue;
-        if (a.altloc == target_altloc) return @intCast(i);
-        if (a.altloc == ' ' and blank_match == null) blank_match = @intCast(i);
+        if (a.altloc == target_altloc) return ai;
+        if (a.altloc == ' ' and blank_match == null) blank_match = ai;
     }
 
     return blank_match;
@@ -235,6 +279,8 @@ pub fn generateMovers(
     defer seen_groups.deinit(allocator);
 
     const atoms = mdl.atoms.items;
+    var added_by_res = try AddedByResidue.build(allocator, mdl);
+    defer added_by_res.deinit(allocator);
 
     for (atoms, 0..) |*atom, idx| {
         if (!atom.is_added) continue;
@@ -276,12 +322,12 @@ pub fn generateMovers(
                 if (named) {
                     const center_name = trimName(&center_name_buf);
                     const axis_name = trimName(&axis_name_buf);
-                    center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, mdl.original_atom_count) orelse {
+                    center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, &added_by_res) orelse {
                         log.warn("center atom '{s}' not found for H '{s}' in {s} (res {d}), skipping", .{ center_name, h_name, comp_id, residue_idx });
                         n_skipped += 1;
                         continue;
                     };
-                    axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, mdl.original_atom_count) orelse {
+                    axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, &added_by_res) orelse {
                         log.warn("axis atom '{s}' not found for H '{s}' in {s} (res {d}), skipping", .{ axis_name, h_name, comp_id, residue_idx });
                         n_skipped += 1;
                         continue;
@@ -330,12 +376,12 @@ pub fn generateMovers(
                 const gop = try seen_groups.getOrPut(allocator, group_key);
                 if (gop.found_existing) continue;
 
-                const center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, mdl.original_atom_count) orelse {
+                const center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, &added_by_res) orelse {
                     log.warn("center atom '{s}' not found for NH2 group in {s} (res {d}), skipping", .{ center_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
                 };
-                const axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, mdl.original_atom_count) orelse {
+                const axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, &added_by_res) orelse {
                     log.warn("axis atom '{s}' not found for NH2 group in {s} (res {d}), skipping", .{ axis_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
@@ -344,13 +390,13 @@ pub fn generateMovers(
                 // Collect exactly the 2 NH2 H atoms for this residue+altloc.
                 var h_indices: [2]u32 = undefined;
                 var h_count: u32 = 0;
-                for (atoms[mdl.original_atom_count..], mdl.original_atom_count..) |*a, ai| {
-                    if (a.residue_idx != residue_idx) continue;
+                for (added_by_res.of(residue_idx)) |ai| {
+                    const a = &atoms[ai];
                     if (!a.is_added) continue;
                     if (a.mover_hint != .rotate_nh2) continue;
                     if (a.altloc != target_altloc) continue;
                     if (h_count < 2) {
-                        h_indices[h_count] = @intCast(ai);
+                        h_indices[h_count] = ai;
                     }
                     h_count += 1;
                 }
@@ -408,12 +454,12 @@ pub fn generateMovers(
                 const gop = try seen_groups.getOrPut(allocator, group_key);
                 if (gop.found_existing) continue;
 
-                const center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, mdl.original_atom_count) orelse {
+                const center_idx = findAtomIdx(atoms, res, residue_idx, center_name, target_altloc, &added_by_res) orelse {
                     log.warn("center atom '{s}' not found for group in {s} (res {d}), skipping", .{ center_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
                 };
-                const axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, mdl.original_atom_count) orelse {
+                const axis_idx = findAtomIdx(atoms, res, residue_idx, axis_name, target_altloc, &added_by_res) orelse {
                     log.warn("axis atom '{s}' not found for group in {s} (res {d}), skipping", .{ axis_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
@@ -422,12 +468,13 @@ pub fn generateMovers(
                 if (is_neutral_lys_sidechain) {
                     var h2_indices: [2]u32 = undefined;
                     var h2_count: u32 = 0;
-                    for (atoms[mdl.original_atom_count..], mdl.original_atom_count..) |*a, ai| {
-                        if (a.residue_idx == residue_idx and a.is_added and a.mover_hint == .rotate_nh3 and a.altloc == target_altloc) {
+                    for (added_by_res.of(residue_idx)) |ai| {
+                        const a = &atoms[ai];
+                        if (a.is_added and a.mover_hint == .rotate_nh3 and a.altloc == target_altloc) {
                             const a_name = a.nameSlice();
                             if (std.mem.eql(u8, a_name, "HZ1") or std.mem.eql(u8, a_name, "HZ2")) {
                                 if (h2_count < 2) {
-                                    h2_indices[h2_count] = @intCast(ai);
+                                    h2_indices[h2_count] = ai;
                                     h2_count += 1;
                                 }
                             }
@@ -440,14 +487,12 @@ pub fn generateMovers(
                     continue;
                 }
 
-                // Find all 3 H atoms with same (residue_idx, center, hint).
-                // Use both standard plan lookup and CCD fallback to match center.
-                // Scan only added atoms (atoms[original_atom_count..]) for efficiency.
+                // Find all 3 H atoms with same (residue_idx, center, hint) via CSR.
                 var h_indices: [3]u32 = undefined;
                 var h_count: u32 = 0;
-                for (atoms[mdl.original_atom_count..], mdl.original_atom_count..) |*a, ai| {
-                    if (a.residue_idx == residue_idx and a.is_added and a.mover_hint == atom.mover_hint and a.altloc == target_altloc) {
-                        // Resolve this H's center via standard plan, CCD, or N-terminal fallback
+                for (added_by_res.of(residue_idx)) |ai| {
+                    const a = &atoms[ai];
+                    if (a.is_added and a.mover_hint == atom.mover_hint and a.altloc == target_altloc) {
                         var a_center: [4]u8 = undefined;
                         var a_axis: [4]u8 = undefined;
                         const has_center = if (findPlanForH(comp_id, a.nameSlice())) |ap| blk: {
@@ -460,7 +505,7 @@ pub fn generateMovers(
 
                         if (has_center and std.mem.eql(u8, trimName(&a_center), center_name)) {
                             if (h_count < 3) {
-                                h_indices[h_count] = @intCast(ai);
+                                h_indices[h_count] = ai;
                                 h_count += 1;
                             }
                         }
@@ -498,17 +543,17 @@ pub fn generateMovers(
                 // O atom: OD1 for ASN, OE1 for GLN
                 const o_name: []const u8 = if (std.mem.eql(u8, comp_id, "ASN")) "OD1" else "OE1";
 
-                const n_at_idx = findAtomIdx(atoms, res, residue_idx, n_name, target_altloc, mdl.original_atom_count) orelse {
+                const n_at_idx = findAtomIdx(atoms, res, residue_idx, n_name, target_altloc, &added_by_res) orelse {
                     log.warn("N atom '{s}' not found for amide flip in {s} (res {d})", .{ n_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
                 };
-                const o_at_idx = findAtomIdx(atoms, res, residue_idx, o_name, target_altloc, mdl.original_atom_count) orelse {
+                const o_at_idx = findAtomIdx(atoms, res, residue_idx, o_name, target_altloc, &added_by_res) orelse {
                     log.warn("O atom '{s}' not found for amide flip in {s} (res {d})", .{ o_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
                 };
-                const c_at_idx = findAtomIdx(atoms, res, residue_idx, c_name, target_altloc, mdl.original_atom_count) orelse {
+                const c_at_idx = findAtomIdx(atoms, res, residue_idx, c_name, target_altloc, &added_by_res) orelse {
                     log.warn("C atom '{s}' not found for amide flip in {s} (res {d})", .{ c_name, comp_id, residue_idx });
                     n_skipped += 1;
                     continue;
@@ -528,7 +573,7 @@ pub fn generateMovers(
                 for (all_plans) |*p| {
                     if (p.mover_hint != .flip_amide) continue;
                     const p_h_name = trimName(&p.h_name);
-                    if (findAtomIdx(atoms, res, residue_idx, p_h_name, target_altloc, mdl.original_atom_count)) |hi| {
+                    if (findAtomIdx(atoms, res, residue_idx, p_h_name, target_altloc, &added_by_res)) |hi| {
                         if (h_count < 2) {
                             h_indices[h_count] = hi;
                             h_count += 1;
@@ -570,22 +615,22 @@ pub fn generateMovers(
                 if (no_flip and charged) continue;
 
                 // Find ring heavy atoms by name
-                const nd1_idx = findAtomIdx(atoms, res, residue_idx, "ND1", target_altloc, mdl.original_atom_count) orelse {
+                const nd1_idx = findAtomIdx(atoms, res, residue_idx, "ND1", target_altloc, &added_by_res) orelse {
                     log.warn("ND1 not found for His flip (res {d})", .{residue_idx});
                     n_skipped += 1;
                     continue;
                 };
-                const cd2_idx = findAtomIdx(atoms, res, residue_idx, "CD2", target_altloc, mdl.original_atom_count) orelse {
+                const cd2_idx = findAtomIdx(atoms, res, residue_idx, "CD2", target_altloc, &added_by_res) orelse {
                     log.warn("CD2 not found for His flip (res {d})", .{residue_idx});
                     n_skipped += 1;
                     continue;
                 };
-                const ce1_idx = findAtomIdx(atoms, res, residue_idx, "CE1", target_altloc, mdl.original_atom_count) orelse {
+                const ce1_idx = findAtomIdx(atoms, res, residue_idx, "CE1", target_altloc, &added_by_res) orelse {
                     log.warn("CE1 not found for His flip (res {d})", .{residue_idx});
                     n_skipped += 1;
                     continue;
                 };
-                const ne2_idx = findAtomIdx(atoms, res, residue_idx, "NE2", target_altloc, mdl.original_atom_count) orelse {
+                const ne2_idx = findAtomIdx(atoms, res, residue_idx, "NE2", target_altloc, &added_by_res) orelse {
                     log.warn("NE2 not found for His flip (res {d})", .{residue_idx});
                     n_skipped += 1;
                     continue;
@@ -596,13 +641,13 @@ pub fn generateMovers(
                 const gop = try seen_groups.getOrPut(allocator, group_key);
                 if (gop.found_existing) continue;
 
-                const cg_idx = findAtomIdx(atoms, res, residue_idx, "CG", target_altloc, mdl.original_atom_count);
+                const cg_idx = findAtomIdx(atoms, res, residue_idx, "CG", target_altloc, &added_by_res);
 
                 // H atoms are optional
-                const hd1_idx = findAtomIdx(atoms, res, residue_idx, "HD1", target_altloc, mdl.original_atom_count);
-                const he2_idx = findAtomIdx(atoms, res, residue_idx, "HE2", target_altloc, mdl.original_atom_count);
-                const hd2_idx = findAtomIdx(atoms, res, residue_idx, "HD2", target_altloc, mdl.original_atom_count);
-                const he1_idx = findAtomIdx(atoms, res, residue_idx, "HE1", target_altloc, mdl.original_atom_count);
+                const hd1_idx = findAtomIdx(atoms, res, residue_idx, "HD1", target_altloc, &added_by_res);
+                const he2_idx = findAtomIdx(atoms, res, residue_idx, "HE2", target_altloc, &added_by_res);
+                const hd2_idx = findAtomIdx(atoms, res, residue_idx, "HD2", target_altloc, &added_by_res);
+                const he1_idx = findAtomIdx(atoms, res, residue_idx, "HE1", target_altloc, &added_by_res);
                 if (charged and (hd1_idx == null or he2_idx == null)) {
                     log.warn("HIP flip needs both HD1 and HE2 (res {d}), skipping", .{residue_idx});
                     n_skipped += 1;
@@ -638,7 +683,7 @@ pub fn generateMovers(
                 var carboxyl_idx: [5]u32 = undefined;
                 var found = true;
                 for (names, 0..) |name, k| {
-                    carboxyl_idx[k] = findAtomIdx(atoms, res, residue_idx, name, target_altloc, mdl.original_atom_count) orelse {
+                    carboxyl_idx[k] = findAtomIdx(atoms, res, residue_idx, name, target_altloc, &added_by_res) orelse {
                         found = false;
                         break;
                     };
@@ -760,12 +805,13 @@ test "findAtomIdx prefers exact altloc and falls back to blank" {
     defer mdl.deinit();
 
     const res0 = mdl.residues.items[0];
-    const orig = mdl.original_atom_count;
+    var added_by_res = try AddedByResidue.build(testing.allocator, &mdl);
+    defer added_by_res.deinit(testing.allocator);
 
-    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "CA", 'A', orig).?, 1);
-    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "CA", 'B', orig).?, 2);
-    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "N", 'A', orig).?, 0);
-    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "N", 'B', orig).?, 0);
+    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "CA", 'A', &added_by_res).?, 1);
+    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "CA", 'B', &added_by_res).?, 2);
+    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "N", 'A', &added_by_res).?, 0);
+    try testing.expectEqual(findAtomIdx(mdl.atoms.items, res0, 0, "N", 'B', &added_by_res).?, 0);
 }
 
 test "generateMovers creates no mover for ALA methyl H" {

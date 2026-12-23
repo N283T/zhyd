@@ -15,20 +15,38 @@ const scoring_mod = @import("scoring.zig");
 const clique_mod = @import("clique.zig");
 const elimination = @import("elimination.zig");
 const rotator_mod = @import("rotator.zig");
+const thread_pool = @import("../thread_pool.zig");
 const ScoreContext = scoring_mod.ScoreContext;
 const buildScoreContext = scoring_mod.buildScoreContext;
 const scoreMover = scoring_mod.scoreMover;
 const scoreMoverWithPositions = scoring_mod.scoreMoverWithPositions;
 
 pub const OptConfig = struct {
-    n_threads: u32 = 0, // Reserved for future optimizer-internal parallelism.
-    // Tabulated brute force sums a few table entries per state, so a million
-    // states is cheap; larger cliques fall back to iterative greedy.
-    brute_force_limit: u64 = 1_000_000,
+    /// Number of worker threads for intra-structure optimization:
+    /// 0 = auto (up to min(cpu_count, 16)), 1 = sequential (used by batch workers).
+    n_threads: u32 = 0,
+    // Small cliques (<= 4096 combinations) use tabulated brute force; larger
+    // sparse cliques go straight to exact variable elimination, which is
+    // orders of magnitude faster while producing the same exact optimum.
+    brute_force_limit: u64 = 4_096,
     // Larger cliques use exact variable elimination unless one of its
     // intermediate tables would hold more entries than this.
     elimination_table_limit: usize = 4_000_000,
     scoring_params: scorer_mod.ScoringParams = .{},
+};
+
+fn resolveOptThreads(n_threads: u32) usize {
+    if (n_threads == 1) return 1;
+    const cpu = std.Thread.getCpuCount() catch 1;
+    const requested: usize = if (n_threads == 0) @min(cpu, 16) else @intCast(n_threads);
+    return @max(1, @min(requested, cpu));
+}
+
+const CliqueOutcome = enum(u8) {
+    brute_force,
+    elimination,
+    need_greedy,
+    oom_singleton,
 };
 
 pub const OptResult = struct {
@@ -74,71 +92,243 @@ pub fn optimize(
 
     result.total_cliques = @intCast(cliques.len);
 
-    // Collect singleton mover indices for a dedicated pass after sequential cliques.
+    // Collect singletons and multi-mover cliques separately.
     var singleton_indices = std.ArrayListUnmanaged(u32).empty;
     defer singleton_indices.deinit(allocator);
-    // Pre-allocate worst-case capacity so that the OOM fallback path's append
-    // calls in the brute-force error handler never need to allocate.
     try singleton_indices.ensureTotalCapacity(allocator, movers.len);
+
+    var multi_cliques = std.ArrayListUnmanaged([]const u32).empty;
+    defer multi_cliques.deinit(allocator);
 
     for (cliques) |clq| {
         if (allFixed(movers, clq)) continue;
         if (clq.len == 1) {
-            // Defer singletons for the singleton pass below.
             try singleton_indices.append(allocator, clq[0]);
             result.n_singletons += 1;
-        } else if (totalStates(movers, clq) <= config.brute_force_limit) {
-            // Brute force: enumerate all combinations
-            optimizeBruteForce(allocator, movers, clq, model, config, &score_ctx, &scratch) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    std.log.warn("brute-force OOM for clique of {d} movers; falling back to singletons", .{clq.len});
-                    for (clq) |mi| try singleton_indices.append(allocator, mi);
-                    result.n_vertex_cut += 1;
-                    continue;
-                },
-            };
-            result.n_brute_force += 1;
         } else {
-            optimizeElimination(allocator, movers, clq, model, config, &score_ctx, &scratch) catch |err| switch (err) {
-                error.TooLarge, error.OutOfMemory => {
-                    std.log.warn("clique of {d} movers too large to solve exactly ({s}); using greedy search", .{ clq.len, @errorName(err) });
-                    optimizeIterativeGreedy(movers, clq, model, config, &score_ctx, allocator, &scratch);
-                    result.n_vertex_cut += 1;
-                    continue;
-                },
-            };
-            result.n_elimination += 1;
+            try multi_cliques.append(allocator, clq);
         }
     }
 
-    // Dispatch singleton optimization sequentially.
-    // TODO: restore optimizer-internal parallelism with std.Io.Group after the Zig 0.16 migration.
-    // Thread safety: optimizeSingleton uses scoreMoverWithPositions which reads other movers'
-    // atoms from model.atoms but does NOT write to model.atoms during scoring. The only
-    // write is to m.best_orientation (a per-mover field; each thread owns a distinct mover).
-    for (singleton_indices.items) |mi| {
-        optimizeSingleton(movers, mi, model, config, &score_ctx, allocator, &scratch);
+    const n_threads = resolveOptThreads(config.n_threads);
+
+    // Phase 1: Solve multi-mover cliques (parallel when beneficial; read-only on model.atoms).
+    if (multi_cliques.items.len > 0) {
+        const outcomes = try allocator.alloc(CliqueOutcome, multi_cliques.items.len);
+        defer allocator.free(outcomes);
+
+        if (n_threads > 1 and multi_cliques.items.len >= 4) {
+            const Ctx = struct {
+                movers: []Mover,
+                cliques: []const []const u32,
+                outcomes: []CliqueOutcome,
+                model: *const Model,
+                config: OptConfig,
+                score_ctx: *const ScoreContext,
+            };
+            const Pool = thread_pool.ThreadPool(Ctx, void);
+            var pool = try Pool.init(
+                allocator,
+                n_threads,
+                struct {
+                    fn work(ctx: Ctx, start: usize, end: usize) void {
+                        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                        defer arena.deinit();
+                        var local_scratch = std.ArrayListUnmanaged(u32).empty;
+                        for (start..end) |ci| {
+                            _ = arena.reset(.retain_capacity);
+                            ctx.outcomes[ci] = solveCliqueNoApply(
+                                arena.allocator(),
+                                ctx.movers,
+                                ctx.cliques[ci],
+                                ctx.model,
+                                ctx.config,
+                                ctx.score_ctx,
+                                &local_scratch,
+                            );
+                        }
+                        local_scratch.deinit(std.heap.smp_allocator);
+                    }
+                }.work,
+                .{
+                    .movers = movers,
+                    .cliques = multi_cliques.items,
+                    .outcomes = outcomes,
+                    .model = model,
+                    .config = config,
+                    .score_ctx = &score_ctx,
+                },
+                multi_cliques.items.len,
+                @max(1, multi_cliques.items.len / (n_threads * 4)),
+            );
+            defer pool.deinit();
+            pool.run();
+        } else {
+            for (multi_cliques.items, 0..) |clq, ci| {
+                outcomes[ci] = solveCliqueNoApply(allocator, movers, clq, model, config, &score_ctx, &scratch);
+            }
+        }
+
+        // Tally outcomes and handle rare greedy/OOM fallbacks sequentially.
+        for (multi_cliques.items, outcomes) |clq, outcome| {
+            switch (outcome) {
+                .brute_force => result.n_brute_force += 1,
+                .elimination => result.n_elimination += 1,
+                .need_greedy => {
+                    std.log.warn("clique of {d} movers too large to solve exactly; using greedy search", .{clq.len});
+                    optimizeIterativeGreedy(movers, clq, model, config, &score_ctx, allocator, &scratch);
+                    result.n_vertex_cut += 1;
+                },
+                .oom_singleton => {
+                    std.log.warn("brute-force OOM for clique of {d} movers; falling back to singletons", .{clq.len});
+                    for (clq) |mi| try singleton_indices.append(allocator, mi);
+                    result.n_vertex_cut += 1;
+                },
+            }
+        }
     }
 
-    // Apply best coarse orientations
+    // Phase 2: Singleton optimization (parallel when >= 32 singletons; each thread
+    // writes only to its own mover's `best_orientation` and never mutates `model.atoms`).
+    if (n_threads > 1 and singleton_indices.items.len >= 32) {
+        const Ctx = struct {
+            movers: []Mover,
+            indices: []const u32,
+            model: *Model,
+            config: OptConfig,
+            score_ctx: *const ScoreContext,
+        };
+        const Pool = thread_pool.ThreadPool(Ctx, void);
+        var pool = try Pool.init(
+            allocator,
+            n_threads,
+            struct {
+                fn work(ctx: Ctx, start: usize, end: usize) void {
+                    var local_scratch = std.ArrayListUnmanaged(u32).empty;
+                    for (ctx.indices[start..end]) |mi| {
+                        optimizeSingleton(ctx.movers, mi, ctx.model, ctx.config, ctx.score_ctx, std.heap.smp_allocator, &local_scratch);
+                    }
+                    local_scratch.deinit(std.heap.smp_allocator);
+                }
+            }.work,
+            .{
+                .movers = movers,
+                .indices = singleton_indices.items,
+                .model = model,
+                .config = config,
+                .score_ctx = &score_ctx,
+            },
+            singleton_indices.items.len,
+            16,
+        );
+        defer pool.deinit();
+        pool.run();
+    } else {
+        for (singleton_indices.items) |mi| {
+            optimizeSingleton(movers, mi, model, config, &score_ctx, allocator, &scratch);
+        }
+    }
+
+    // Apply best coarse orientations on the main thread.
     for (movers) |*m| {
         m.applyOrientation(model.atoms.items, m.best_orientation);
         m.current_orientation = m.best_orientation;
     }
 
-    // Fine search phase: refine each mover around its coarse best.
-    for (0..movers.len) |mi| {
-        var best_fine_positions: ?[]math_mod.Vec3(f32) = null;
-        fineSearchMover(allocator, movers, @intCast(mi), model, config, &score_ctx, &scratch, &best_fine_positions);
-        if (best_fine_positions) |positions| {
-            defer allocator.free(positions);
-            for (movers[mi].atom_indices, 0..) |ai, j| {
-                model.atoms.items[ai].pos = positions[j];
+    // Phase 3: Fine search phase (parallel when >= 32 movers).
+    if (n_threads > 1 and movers.len >= 32) {
+        const fine_out = try allocator.alloc(?[]math_mod.Vec3(f32), movers.len);
+        defer {
+            for (fine_out) |opt_p| if (opt_p) |p| std.heap.smp_allocator.free(p);
+            allocator.free(fine_out);
+        }
+        @memset(fine_out, null);
+
+        const Ctx = struct {
+            movers: []Mover,
+            model: *Model,
+            config: OptConfig,
+            score_ctx: *const ScoreContext,
+            fine_out: []?[]math_mod.Vec3(f32),
+        };
+        const Pool = thread_pool.ThreadPool(Ctx, void);
+        var pool = try Pool.init(
+            allocator,
+            n_threads,
+            struct {
+                fn work(ctx: Ctx, start: usize, end: usize) void {
+                    var local_scratch = std.ArrayListUnmanaged(u32).empty;
+                    for (start..end) |mi| {
+                        fineSearchMover(std.heap.smp_allocator, ctx.movers, @intCast(mi), ctx.model, ctx.config, ctx.score_ctx, &local_scratch, &ctx.fine_out[mi]);
+                    }
+                    local_scratch.deinit(std.heap.smp_allocator);
+                }
+            }.work,
+            .{
+                .movers = movers,
+                .model = model,
+                .config = config,
+                .score_ctx = &score_ctx,
+                .fine_out = fine_out,
+            },
+            movers.len,
+            16,
+        );
+        defer pool.deinit();
+        pool.run();
+
+        for (fine_out, 0..) |opt_pos, mi| {
+            if (opt_pos) |positions| {
+                for (movers[mi].atom_indices, 0..) |ai, j| {
+                    if (ai == Mover.ABSENT_IDX) continue;
+                    model.atoms.items[ai].pos = positions[j];
+                }
+            }
+        }
+    } else {
+        for (0..movers.len) |mi| {
+            var best_fine_positions: ?[]math_mod.Vec3(f32) = null;
+            fineSearchMover(allocator, movers, @intCast(mi), model, config, &score_ctx, &scratch, &best_fine_positions);
+            if (best_fine_positions) |positions| {
+                defer allocator.free(positions);
+                for (movers[mi].atom_indices, 0..) |ai, j| {
+                    if (ai == Mover.ABSENT_IDX) continue;
+                    model.atoms.items[ai].pos = positions[j];
+                }
             }
         }
     }
 
     return result;
+}
+
+/// Solve a single multi-mover clique without writing to `model.atoms` (only sets
+/// `movers[mi].best_orientation` for `mi` in `clq`), making it safe to run in parallel
+/// across disjoint cliques.
+fn solveCliqueNoApply(
+    allocator: Allocator,
+    movers: []Mover,
+    clq: []const u32,
+    model: *const Model,
+    config: OptConfig,
+    score_ctx: *const ScoreContext,
+    scratch: *std.ArrayListUnmanaged(u32),
+) CliqueOutcome {
+    if (totalStates(movers, clq) <= config.brute_force_limit) {
+        const best = computeBruteForceBest(allocator, movers, clq, model, config, score_ctx, scratch) catch return .oom_singleton;
+        defer allocator.free(best);
+        for (clq, 0..) |mi, i| {
+            movers[mi].best_orientation = candidateOrientation(&movers[mi], best[i]);
+        }
+        return .brute_force;
+    } else {
+        const best = computeEliminationBest(allocator, movers, clq, model, config, score_ctx, scratch) catch return .need_greedy;
+        defer allocator.free(best);
+        for (clq, 0..) |mi, i| {
+            movers[mi].best_orientation = candidateOrientation(&movers[mi], best[i]);
+        }
+        return .elimination;
+    }
 }
 
 fn optimizeSingleton(
@@ -260,9 +450,9 @@ pub const CliqueTables = struct {
 /// candidate orientations.
 fn buildCliqueTables(
     allocator: Allocator,
-    movers: []Mover,
+    movers: []const Mover,
     clq: []const u32,
-    model: *Model,
+    model: *const Model,
     config: OptConfig,
     score_ctx: *const ScoreContext,
     scratch: *std.ArrayListUnmanaged(u32),
@@ -347,15 +537,15 @@ fn applyCandidates(movers: []Mover, clq: []const u32, atoms: []model_mod.Atom, c
 /// the prefix of the mixed-radix counter. Scoring every mover from scratch
 /// for each combination made cliques near `brute_force_limit` take tens of
 /// seconds.
-fn optimizeBruteForce(
+fn computeBruteForceBest(
     allocator: Allocator,
-    movers: []Mover,
+    movers: []const Mover,
     clq: []const u32,
-    model: *Model,
+    model: *const Model,
     config: OptConfig,
     score_ctx: *const ScoreContext,
     scratch: *std.ArrayListUnmanaged(u32),
-) !void {
+) ![]u16 {
     const n = clq.len;
     var tables = try buildCliqueTables(allocator, movers, clq, model, config, score_ctx, scratch);
     defer tables.deinit(allocator);
@@ -376,7 +566,7 @@ fn optimizeBruteForce(
     defer allocator.free(cand);
     @memset(cand, 0);
     const best = try allocator.alloc(u16, n);
-    defer allocator.free(best);
+    errdefer allocator.free(best);
     @memset(best, 0);
     const prefix = try allocator.alloc(f32, n + 1);
     defer allocator.free(prefix);
@@ -409,7 +599,44 @@ fn optimizeBruteForce(
         first_dirty = k;
     }
 
+    return best;
+}
+
+fn optimizeBruteForce(
+    allocator: Allocator,
+    movers: []Mover,
+    clq: []const u32,
+    model: *Model,
+    config: OptConfig,
+    score_ctx: *const ScoreContext,
+    scratch: *std.ArrayListUnmanaged(u32),
+) !void {
+    const best = try computeBruteForceBest(allocator, movers, clq, model, config, score_ctx, scratch);
+    defer allocator.free(best);
     applyCandidates(movers, clq, model.atoms.items, best);
+}
+
+fn computeEliminationBest(
+    allocator: Allocator,
+    movers: []const Mover,
+    clq: []const u32,
+    model: *const Model,
+    config: OptConfig,
+    score_ctx: *const ScoreContext,
+    scratch: *std.ArrayListUnmanaged(u32),
+) ![]u16 {
+    var tables = try buildCliqueTables(allocator, movers, clq, model, config, score_ctx, scratch);
+    defer tables.deinit(allocator);
+    const best = try allocator.alloc(u16, clq.len);
+    errdefer allocator.free(best);
+    try elimination.solve(allocator, .{
+        .card = tables.n_cand,
+        .unary_offsets = tables.unary_offsets,
+        .unary = tables.unary,
+        .pairs = tables.pairs,
+        .pair_table = tables.pair_table,
+    }, config.elimination_table_limit, best);
+    return best;
 }
 
 /// Exact search for cliques too large to enumerate: variable elimination
@@ -425,17 +652,8 @@ fn optimizeElimination(
     score_ctx: *const ScoreContext,
     scratch: *std.ArrayListUnmanaged(u32),
 ) !void {
-    var tables = try buildCliqueTables(allocator, movers, clq, model, config, score_ctx, scratch);
-    defer tables.deinit(allocator);
-    const best = try allocator.alloc(u16, clq.len);
+    const best = try computeEliminationBest(allocator, movers, clq, model, config, score_ctx, scratch);
     defer allocator.free(best);
-    try elimination.solve(allocator, .{
-        .card = tables.n_cand,
-        .unary_offsets = tables.unary_offsets,
-        .unary = tables.unary,
-        .pairs = tables.pairs,
-        .pair_table = tables.pair_table,
-    }, config.elimination_table_limit, best);
     applyCandidates(movers, clq, model.atoms.items, best);
 }
 

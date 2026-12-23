@@ -131,9 +131,19 @@ pub fn addHydrogensWithConfig(
         if (bond.atom_2 < mdl.atoms.items.len) mdl.atoms.items[bond.atom_2].flags.bonded_inter_residue = true;
     }
 
+    // Reserve space for ~1 H per heavy atom up front to avoid repeated reallocs.
+    try mdl.atoms.ensureUnusedCapacity(mdl.allocator, mdl.atoms.items.len);
+
     // Build a CellList over all non-hydrogen atoms so that water neighbor
-    // queries (max radius 4.0 Å) can run in O(1) instead of O(N).
-    // We collect positions and a mapping from CellList index → atom index.
+    // queries (max radius 4.0 Å) can run in O(1) instead of O(N),
+    // skipping construction entirely when the model has no water residues.
+    const has_water_residues = if (config.water.enabled) blk: {
+        for (mdl.residues.items) |res| {
+            if (water_mod.isWaterResidue(res, res.compIdSlice())) break :blk true;
+        }
+        break :blk false;
+    } else false;
+
     var water_cell_ctx: ?water_mod.WaterCellCtx = null;
     defer if (water_cell_ctx) |*ctx| {
         ctx.cell_list.deinit();
@@ -141,7 +151,7 @@ pub fn addHydrogensWithConfig(
         mdl.allocator.free(ctx.atom_indices);
     };
 
-    if (config.water.enabled) blk: {
+    if (has_water_residues) blk: {
         var positions = std.ArrayListUnmanaged(Vec3f32).empty;
         var atom_idx_map = std.ArrayListUnmanaged(u32).empty;
         errdefer positions.deinit(mdl.allocator);

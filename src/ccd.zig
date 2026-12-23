@@ -250,6 +250,10 @@ pub fn parseComponentDict(allocator: Allocator, source: []const u8) !ComponentDi
 
     var builder = Builder{ .allocator = allocator };
     defer builder.deinit();
+    var loop_tags = std.ArrayListUnmanaged([]const u8).empty;
+    defer loop_tags.deinit(allocator);
+    var loop_row = std.ArrayListUnmanaged([]const u8).empty;
+    defer loop_row.deinit(allocator);
 
     var tok = try Tokenizer.init(source);
     var pending: ?Token = null;
@@ -334,7 +338,7 @@ pub fn parseComponentDict(allocator: Allocator, source: []const u8) !ComponentDi
 
             .loop => {
                 try builder.flushPairs();
-                pending = try parseLoop(&tok, source, &builder);
+                pending = try parseLoop(&tok, source, &builder, &loop_tags, &loop_row);
             },
 
             .save_begin, .save_end => {},
@@ -347,10 +351,15 @@ pub fn parseComponentDict(allocator: Allocator, source: []const u8) !ComponentDi
 }
 
 /// Parse a loop_ block. Returns the first non-value token after the loop (may be eof).
-fn parseLoop(tok: *Tokenizer, source: []const u8, builder: *Builder) !Token {
-    // --- Phase 1: collect tags ---
-    var tags = std.ArrayListUnmanaged([]const u8).empty;
-    defer tags.deinit(builder.allocator);
+fn parseLoop(
+    tok: *Tokenizer,
+    source: []const u8,
+    builder: *Builder,
+    tags: *std.ArrayListUnmanaged([]const u8),
+    row: *std.ArrayListUnmanaged([]const u8),
+) !Token {
+    // --- Phase 1: collect tags (reusing caller buffer) ---
+    tags.clearRetainingCapacity();
 
     var first_non_tag: Token = undefined;
     while (true) {
@@ -367,6 +376,16 @@ fn parseLoop(tok: *Tokenizer, source: []const u8, builder: *Builder) !Token {
 
     // --- Phase 2: identify loop kind ---
     const kind = detectLoopKind(tags.items);
+
+    // Fast skip for irrelevant loops (descriptors, identifiers, audit): avoid
+    // allocating/populating row arrays for >60% of tokens in components.cif.
+    if (kind == .other) {
+        var next_tok = first_non_tag;
+        while (next_tok.type == .value) {
+            next_tok = tok.next();
+        }
+        return next_tok;
+    }
 
     // Build column index maps
     var atom_cols = AtomColIdx{};
@@ -398,10 +417,6 @@ fn parseLoop(tok: *Tokenizer, source: []const u8, builder: *Builder) !Token {
     const ncols = tags.items.len;
 
     // --- Phase 3: consume values row by row ---
-    // Collect one row at a time (ncols values)
-    var row = std.ArrayListUnmanaged([]const u8).empty;
-    defer row.deinit(builder.allocator);
-
     var next_tok = first_non_tag;
     while (next_tok.type == .value) {
         // Build a row
@@ -421,7 +436,7 @@ fn parseLoop(tok: *Tokenizer, source: []const u8, builder: *Builder) !Token {
         switch (kind) {
             .atom => try processAtomRow(builder, row.items, atom_cols),
             .bond => try processBondRow(builder, row.items, bond_cols),
-            .other => {},
+            .other => unreachable,
         }
 
         next_tok = tok.next();

@@ -696,9 +696,8 @@ fn atomTypeSymbol(atom: Atom, output_isotope: place.OutputIsotope) []const u8 {
 /// Write a cell value padded to min_width with trailing spaces.
 fn writePaddedCell(writer: anytype, val: []const u8, min_width: usize) !void {
     try writer.writeAll(val);
-    var i: usize = val.len;
-    while (i < min_width) : (i += 1) {
-        try writer.writeByte(' ');
+    if (val.len < min_width) {
+        try writer.splatByteAll(' ', min_width - val.len);
     }
 }
 
