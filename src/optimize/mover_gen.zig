@@ -372,10 +372,7 @@ pub fn generateMovers(
             },
             .rotate_methyl => continue,
             .rotate_nh3 => {
-                if (residue_state) |state| {
-                    if (state == .lys and state.lys == .neutral) continue;
-                }
-                // Group rotator: 3 H atoms share same center.
+                // Group rotator: 3 H atoms share same center (or 2 H for neutral LYS NZ).
                 // Try standard plan first, fall back to CCD topology.
                 var center_name_raw: [4]u8 = undefined;
                 var axis_name_buf: [4]u8 = undefined;
@@ -399,6 +396,13 @@ pub fn generateMovers(
                     continue;
                 }
 
+                // Neutral LYS side chain (-NH2 on NZ) only has 2 H atoms (HZ1, HZ2),
+                // while an N-terminal neutral LYS still keeps its N-terminal -NH3+ on N.
+                const is_neutral_lys_sidechain = if (residue_state) |state|
+                    (state == .lys and state.lys == .neutral and std.mem.eql(u8, center_name, "NZ"))
+                else
+                    false;
+
                 // Dedup key (normalize padding so CCD 'N   ' and PDB ' N  ' match)
                 const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = normalizeNameKey(center_name_raw), .altloc = target_altloc };
                 const gop = try seen_groups.getOrPut(allocator, group_key);
@@ -414,6 +418,27 @@ pub fn generateMovers(
                     n_skipped += 1;
                     continue;
                 };
+
+                if (is_neutral_lys_sidechain) {
+                    var h2_indices: [2]u32 = undefined;
+                    var h2_count: u32 = 0;
+                    for (atoms[mdl.original_atom_count..], mdl.original_atom_count..) |*a, ai| {
+                        if (a.residue_idx == residue_idx and a.is_added and a.mover_hint == .rotate_nh3 and a.altloc == target_altloc) {
+                            const a_name = a.nameSlice();
+                            if (std.mem.eql(u8, a_name, "HZ1") or std.mem.eql(u8, a_name, "HZ2")) {
+                                if (h2_count < 2) {
+                                    h2_indices[h2_count] = @intCast(ai);
+                                    h2_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    if (h2_count == 2) {
+                        const mover = try rotator.createNH2Rotator(allocator, atoms, h2_indices, center_idx, axis_idx, residue_idx);
+                        try movers.append(allocator, mover);
+                    }
+                    continue;
+                }
 
                 // Find all 3 H atoms with same (residue_idx, center, hint).
                 // Use both standard plan lookup and CCD fallback to match center.

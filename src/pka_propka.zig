@@ -85,13 +85,14 @@ fn encodePdb(allocator: std.mem.Allocator, mdl: *const Model, options: Options) 
             if (pc != res.chain_idx and prev_polymer) try w.writeAll("TER   \n");
         }
         prev_chain = res.chain_idx;
-        prev_polymer = res.entity_type == .polymer;
+        const is_poly = res.entity_type == .polymer or (res.entity_type == .unknown and isStandardResidue(res.compIdSlice()));
+        prev_polymer = is_poly;
         const alias = aliases.get(mdl.chains.items[res.chain_idx].authSlice()).?;
         try residues.put(allocator, .{ .chain = alias, .res_num = res.auth_seq_id, .icode = res.ins_code }, atom.residue_idx);
         serial = serial % 99999 + 1;
         // PDB convention (and PROPKA's ligand handling): only standard
         // residues are ATOM; modified polymer residues are HETATM.
-        const record = if (res.entity_type == .polymer and isStandardResidue(res.compIdSlice())) "ATOM  " else "HETATM";
+        const record = if (is_poly and isStandardResidue(res.compIdSlice())) "ATOM  " else "HETATM";
         const sym = format.elementSymbol(atom.element_type);
         const name4 = pdb_writer.formatAtomNamePdb(atom.nameSlice(), sym);
         const comp = res.compIdSlice();
@@ -129,7 +130,7 @@ fn isStandardResidue(comp: []const u8) bool {
 fn isWater(res: model_mod.Residue) bool {
     if (res.entity_type == .water) return true;
     const comp = res.compIdSlice();
-    return std.mem.eql(u8, comp, "HOH") or std.mem.eql(u8, comp, "WAT") or std.mem.eql(u8, comp, "DOD");
+    return std.mem.eql(u8, comp, "HOH") or std.mem.eql(u8, comp, "H2O") or std.mem.eql(u8, comp, "WAT") or std.mem.eql(u8, comp, "DOD");
 }
 
 pub const Options = struct {

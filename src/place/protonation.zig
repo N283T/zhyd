@@ -1,7 +1,9 @@
 const std = @import("std");
 
+threadlocal var tls_threaded: std.Io.Threaded = .init_single_threaded;
+
 fn defaultIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+    return tls_threaded.io();
 }
 const model_mod = @import("../model.zig");
 const fixed_string = @import("../model/fixed_string.zig");
@@ -46,6 +48,9 @@ pub const Source = enum { user, pka };
 
 pub const Entry = struct {
     selector: ResidueSelector,
+    /// Optional exact residue index for model-scoped entries (such as `.pka`),
+    /// preventing cross-chain selector collisions when auth/label chain IDs overlap.
+    residue_idx: ?u32 = null,
     comp_id: FixedString(5) = .{},
     state: ResidueState,
     source: Source = .user,
@@ -79,6 +84,10 @@ pub const ProtonationOverrides = struct {
         while (i > 0) {
             i -= 1;
             const entry = &self.entries[i];
+            if (entry.residue_idx) |exact_ri| {
+                if (exact_ri == res_idx) return entry;
+                continue;
+            }
             if (!std.mem.eql(u8, entry.compIdSlice(), res.compIdSlice())) continue;
             if (entry.selector.matches(mdl, res_idx)) return entry;
         }

@@ -47,7 +47,14 @@ pub fn solve(allocator: std.mem.Allocator, groups: []Group, pairs: []Pair, param
     const parent = try allocator.alloc(u32, groups.len);
     defer allocator.free(parent);
     for (parent, 0..) |*p, i| p.* = @intCast(i);
-    for (pairs) |pair| unite(parent, pair.g1, pair.g2);
+    const has_pair = try allocator.alloc(bool, groups.len);
+    defer allocator.free(has_pair);
+    @memset(has_pair, false);
+    for (pairs) |pair| {
+        unite(parent, pair.g1, pair.g2);
+        has_pair[pair.g1] = true;
+        has_pair[pair.g2] = true;
+    }
 
     const done = try allocator.alloc(bool, groups.len);
     defer allocator.free(done);
@@ -57,6 +64,8 @@ pub fn solve(allocator: std.mem.Allocator, groups: []Group, pairs: []Pair, param
     defer members.deinit(allocator);
     var comp_pairs: std.ArrayListUnmanaged(Pair) = .empty;
     defer comp_pairs.deinit(allocator);
+    var comp_pair_indices: std.ArrayListUnmanaged(usize) = .empty;
+    defer comp_pair_indices.deinit(allocator);
 
     for (pairs) |first| {
         const root = find(parent, first.g1);
@@ -64,28 +73,29 @@ pub fn solve(allocator: std.mem.Allocator, groups: []Group, pairs: []Pair, param
         done[root] = true;
         members.clearRetainingCapacity();
         comp_pairs.clearRetainingCapacity();
+        comp_pair_indices.clearRetainingCapacity();
         for (groups, 0..) |_, gi| {
-            if (find(parent, @intCast(gi)) == root and inPairs(pairs, @intCast(gi))) try members.append(allocator, @intCast(gi));
+            if (has_pair[gi] and find(parent, @intCast(gi)) == root) try members.append(allocator, @intCast(gi));
         }
-        for (pairs) |pair| {
-            if (find(parent, pair.g1) == root) try comp_pairs.append(allocator, pair);
+        for (pairs, 0..) |pair, pi| {
+            if (find(parent, pair.g1) == root) {
+                try comp_pairs.append(allocator, pair);
+                try comp_pair_indices.append(allocator, pi);
+            }
         }
         if (members.items.len > max_exact) {
             stats.fallback_components += 1;
             try iterative.solve(allocator, groups, comp_pairs.items, params);
+            // Copy back determinant contributions so --determinants retains fallback components.
+            for (comp_pairs.items, comp_pair_indices.items) |cp, orig_i| {
+                pairs[orig_i] = cp;
+            }
             continue;
         }
         stats.exact_components += 1;
         try solveExact(allocator, groups, members.items, comp_pairs.items);
     }
     return stats;
-}
-
-fn inPairs(pairs: []const Pair, g: u32) bool {
-    for (pairs) |pair| {
-        if (pair.g1 == g or pair.g2 == g) return true;
-    }
-    return false;
 }
 
 fn find(parent: []u32, x: u32) u32 {
@@ -201,8 +211,9 @@ fn fractions(a: []const f64, nprot: []const f64, n: usize, ph: f64, out: *[max_e
     for (a, nprot) |ax, nx| gmin = @min(gmin, ax + ph * nx);
     var z: f64 = 0;
     var acc: [max_exact]f64 = @splat(0);
+    const neg_ln10: f64 = -std.math.ln10;
     for (a, nprot, 0..) |ax, nx, x| {
-        const w = std.math.pow(f64, 10.0, -(ax + ph * nx - gmin));
+        const w = @exp(neg_ln10 * (ax + ph * nx - gmin));
         z += w;
         for (0..n) |k| {
             if (x & (@as(usize, 1) << @intCast(k)) != 0) acc[k] += w;

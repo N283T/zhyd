@@ -182,12 +182,14 @@ pub fn sideChainHbond(conf: *const Conformation, g1: *const Group, g2: *const Gr
 
     const atoms = conf.atoms.items;
     var angle: f64 = 1.0;
-    if (g2.gtype.isAngular()) {
+    if (g2.gtype.isAngular() and atoms[cp.b].isHydrogen()) {
         const a2 = atoms[cp.b];
-        angle = if (a2.isHydrogen()) angleFactor(atoms[a2.parent].pos, a2.pos, atoms[cp.a].pos) else 0.0;
-    } else if (g1.gtype.isAngular()) {
+        angle = angleFactor(atoms[a2.parent].pos, a2.pos, atoms[cp.a].pos);
+    } else if (g1.gtype.isAngular() and atoms[cp.a].isHydrogen()) {
         const a1 = atoms[cp.a];
-        angle = if (a1.isHydrogen()) angleFactor(atoms[a1.parent].pos, a1.pos, atoms[cp.b].pos) else 0.0;
+        angle = angleFactor(atoms[a1.parent].pos, a1.pos, atoms[cp.b].pos);
+    } else if (g2.gtype.isAngular() or g1.gtype.isAngular()) {
+        angle = 0.0;
     }
     angle = sideChainAngle(angle, params);
     if (g1.gtype == .coo and g2.gtype == .coo) {
@@ -438,4 +440,29 @@ test "Q2: a negative angle cosine gives no side-chain H-bond" {
     conf.atoms.items[2].pos.x = 1.31;
     try testing.expectApproxEqAbs(0.85 * cos, sideChainHbond(&conf, &asp, &trp, q2), 1e-12);
     try testing.expectApproxEqAbs(0.85 * cos, sideChainHbond(&conf, &asp, &trp, .{}), 1e-12);
+}
+
+test "HIS-AMD side-chain H-bond is symmetric in residue order" {
+    var conf = Conformation{ .allocator = testing.allocator };
+    defer conf.deinit();
+    // HIS NE2 at (0,0,0), HE2 at (1.01,0,0); ASN OD1 at (2.80,0,0) (linear H-bond, cos = 1).
+    try conf.atoms.append(testing.allocator, testAtom(0, 0, .n, 1));
+    var h = testAtom(1.01, 0, .h, 1);
+    h.parent = 0;
+    try conf.atoms.append(testing.allocator, h);
+    try conf.atoms.append(testing.allocator, testAtom(2.80, 0, .o, 5));
+
+    var his = Group{ .gtype = .his, .kind = .his, .residue_idx = 1, .group_atom = 0, .center = conf.atoms.items[0].pos, .q = 1, .model_pka = 6.5 };
+    his.acid_list.append(0);
+    his.acid_list.append(1);
+    his.base_list.append(0);
+
+    var amd = Group{ .gtype = .amd, .residue_idx = 5, .group_atom = 2, .center = conf.atoms.items[2].pos };
+    amd.base_list.append(2);
+    amd.acid_list.append(2);
+
+    const h_his_first = sideChainHbond(&conf, &amd, &his, .{});
+    const h_amd_first = sideChainHbond(&conf, &his, &amd, .{});
+    try testing.expect(h_his_first > 0.5);
+    try testing.expectApproxEqAbs(h_his_first, h_amd_first, 1e-12);
 }
