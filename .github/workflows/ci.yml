@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
+      - '.github/workflows/publish.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  changes:
+    name: Detect documentation-only changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          files=""
+          if [ "$EVENT" = pull_request ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+              --jq 'if (.files | length) >= 300 then "" else .files[] | .filename, (.previous_filename // empty) end')
+          fi
+          code=false
+          [ -n "$files" ] || code=true
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              *.md | docs/* | LICENSE | .gitignore) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Files other than documentation changed: $code"
+
+  fmt:
+    needs: [changes]
+    runs-on: ubuntu-latest
+    name: Format check
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-key: ${{ hashFiles('build.zig.zon') }}
+
+      - name: Check formatting
+        if: needs.changes.outputs.code == 'true'
+        run: zig fmt --check src/ build.zig
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux
+          - os: macos-latest
+            name: macOS
+
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
+    name: Build (${{ matrix.name }})
+    needs: [changes, fmt]
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-key: ${{ hashFiles('build.zig.zon') }}
+
+      - name: Run Zig tests
+        if: needs.changes.outputs.code == 'true'
+        run: zig build test --summary all
+
+      - name: Build ReleaseFast
+        if: needs.changes.outputs.code == 'true'
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Smoke test CLI
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          ./zig-out/bin/zhyd --help
+          ./zig-out/bin/zhyd --version
+
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux
+            lib_path: ./zig-out/lib/libzhyd.so
+          - os: macos-latest
+            name: macOS
+            lib_path: ./zig-out/lib/libzhyd.dylib
+          - os: windows-latest
+            name: Windows
+            lib_path: ./zig-out/bin/zhyd.dll
+
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
+    name: Python (${{ matrix.name }})
+    needs: [changes, fmt]
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-key: ${{ hashFiles('build.zig.zon') }}
+
+      - name: Build shared library and CLI
+        if: needs.changes.outputs.code == 'true'
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Check shared library exists
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: ls -la ${{ matrix.lib_path }}
+
+      - name: Setup Python
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        if: needs.changes.outputs.code == 'true'
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      - name: Install Python package
+        if: needs.changes.outputs.code == 'true'
+        working-directory: python
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Run Python tests
+        if: needs.changes.outputs.code == 'true'
+        working-directory: python
+        run: pytest tests/ -v
+
+      - name: Run linter and formatter check
+        if: needs.changes.outputs.code == 'true'
+        working-directory: python
+        run: |
+          ruff check zhyd/ tests/ hatch_build.py
+          ruff format --check zhyd/ tests/ hatch_build.py
+
+      - name: Check package and library versions agree
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          python -c "
+          import importlib.metadata
+          import zhyd
+          pkg = importlib.metadata.version('zhyd')
+          lib = zhyd.get_version()
+          assert pkg == lib == zhyd.__version__, f'version mismatch: pkg={pkg}, lib={lib}, mod={zhyd.__version__}'
+          "
+
+      - name: Test bundled CLI
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          zhyd --help
+          zhyd --version

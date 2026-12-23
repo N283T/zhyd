@@ -39,8 +39,7 @@ def _import_biopython() -> tuple[Any, Any]:
         return MMCIFIO, MMCIFParser
     except ImportError as e:
         msg = (
-            "biopython is required for this integration. "
-            "Install with: pip install zhyd[biopython]"
+            "biopython is required for this integration. Install with: pip install zhyd[biopython]"
         )
         raise ImportError(msg) from e
 

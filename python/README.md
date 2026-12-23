@@ -4,19 +4,25 @@ Python bindings for [zhyd](https://github.com/N283T/zhyd) — fast hydrogen plac
 
 ## Installation
 
-From a local checkout (requires Zig 0.17.1+):
-
 ```bash
-zig build -Doptimize=ReleaseFast
-uv pip install -e ./python
+pip install zhyd
+# or with uv
+uv pip install zhyd
 ```
 
 Optional structural-biology integrations:
 
 ```bash
-uv pip install -e "./python[gemmi]"      # gemmi
-uv pip install -e "./python[biotite]"    # biotite
-uv pip install -e "./python[biopython]"  # biopython
+pip install "zhyd[gemmi]"      # gemmi
+pip install "zhyd[biotite]"    # biotite
+pip install "zhyd[biopython]"  # biopython
+```
+
+From a local source checkout (requires Zig 0.17.1+):
+
+```bash
+zig build -Doptimize=ReleaseFast
+uv pip install -e ./python
 ```
 
 ## Quickstart
