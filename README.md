@@ -220,6 +220,26 @@ Targets and values:
   `1` (H on OD2/OE2)
 - rotators: center atom name plus coarse orientation index, for example `SER OG 6`
 
+## Python API
+
+Python bindings (backed by the `libzhyd` C ABI shared library via CFFI) live in
+`python/` (see [python/README.md](python/README.md)):
+
+```bash
+zig build -Doptimize=ReleaseFast
+uv pip install -e ./python
+```
+
+```python
+import zhyd
+
+res = zhyd.add_hydrogens("protein.cif", ph=7.4)
+pka = zhyd.predict_pka("protein.cif", determinants=True)
+```
+
+Optional integrations are available for `gemmi`, `biotite`, and `biopython`
+(`zhyd.integrations.{gemmi,biotite,biopython}`).
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.

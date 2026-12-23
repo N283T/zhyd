@@ -591,6 +591,104 @@ fn writeJsonlLine(writer: anytype, file_result: FileResult) !void {
 // Entry point
 // ---------------------------------------------------------------------------
 
+pub fn runWithResult(
+    allocator: Allocator,
+    config: BatchConfig,
+    borrowed_dict: ?*const zhyd.ccd.ComponentDict,
+    borrowed_sdf_dict: ?*const zhyd.ccd.ComponentDict,
+) !BatchResult {
+    const io = defaultIo();
+    // 1. Load CCD dictionary (once, unless borrowed)
+    var ccd_dict: ?zhyd.ccd.ComponentDict = null;
+    if (borrowed_dict == null) {
+        if (config.dict_path) |dict_path| {
+            const dict_source = try run_mod.readFile(allocator, dict_path);
+            defer allocator.free(dict_source);
+            ccd_dict = try zhyd.ccd_binary.loadDict(allocator, dict_source);
+        }
+    }
+    defer if (ccd_dict) |*d| d.deinit();
+
+    // 1b. Load SDF topology dictionary (once, optional, unless borrowed)
+    var sdf_dict: ?zhyd.ccd.ComponentDict = null;
+    if (borrowed_sdf_dict == null) {
+        if (config.sdf_path) |sdf_path| {
+            const sdf_source = try run_mod.readFile(allocator, sdf_path);
+            defer allocator.free(sdf_source);
+            sdf_dict = zhyd.sdf.parseSdf(allocator, sdf_source) catch |err| {
+                if (!config.quiet) std.debug.print("Error: failed to parse SDF file '{s}': {s}\n", .{ sdf_path, @errorName(err) });
+                return err;
+            };
+        }
+    }
+    defer if (sdf_dict) |*d| d.deinit();
+
+    // 2. Scan directory
+    const files = try scanDirectory(allocator, config.input_dir);
+    defer {
+        for (files) |f| allocator.free(f);
+        allocator.free(files);
+    }
+
+    if (files.len == 0) {
+        if (!config.quiet) std.debug.print("Error: no structure files (.cif, .pdb, .ent, or .gz variants) found in '{s}'\n", .{config.input_dir});
+        return error.NoFilesFound;
+    }
+
+    if (!config.quiet) {
+        std.debug.print("Found {d} structure files in '{s}'\n", .{ files.len, config.input_dir });
+    }
+
+    // 3. Determine output directory (strip trailing slashes so "dir/" -> "dir_reduced")
+    const output_dir: []const u8 = if (config.output_dir) |od|
+        od
+    else blk: {
+        const trimmed = std.mem.trimEnd(u8, config.input_dir, "/\\");
+        const base = if (trimmed.len > 0) trimmed else config.input_dir;
+        const default = try allocator.print("{s}_reduced", .{base});
+        break :blk default;
+    };
+    defer if (config.output_dir == null) allocator.free(output_dir);
+
+    // 4. Create output directory
+    std.Io.Dir.cwd().createDirPath(io, output_dir) catch |err| {
+        if (!config.quiet) std.debug.print("Error: cannot create output directory '{s}': {s}\n", .{ output_dir, @errorName(err) });
+        return err;
+    };
+
+    // 5. Set up JSONL streaming writer (if requested)
+    var jsonl_file: ?std.Io.File = null;
+    var jsonl_file_needs_close = false;
+    if (config.jsonl_path) |path| {
+        jsonl_file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        jsonl_file_needs_close = true;
+    }
+    defer if (jsonl_file_needs_close) {
+        if (jsonl_file) |f| f.close(io);
+    };
+
+    var jsonl_stream_storage: JsonlStreamWriter = if (jsonl_file) |jf|
+        JsonlStreamWriter{ .file = jf }
+    else
+        undefined;
+    const jsonl_stream_ptr: ?*JsonlStreamWriter = if (jsonl_file != null) &jsonl_stream_storage else null;
+
+    const effective_dict: ?*const zhyd.ccd.ComponentDict = borrowed_dict orelse if (ccd_dict) |*d| d else null;
+    const effective_sdf: ?*const zhyd.ccd.ComponentDict = borrowed_sdf_dict orelse if (sdf_dict) |*d| d else null;
+
+    // 6. Process files (parallel or sequential)
+    return try runBatchParallel(
+        allocator,
+        files,
+        config.input_dir,
+        output_dir,
+        effective_dict,
+        effective_sdf,
+        &config,
+        jsonl_stream_ptr,
+    );
+}
+
 pub fn run(allocator: Allocator, config: BatchConfig) !void {
     const io = defaultIo();
     var wall = timing.Stopwatch.start();

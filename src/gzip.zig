@@ -15,6 +15,38 @@ const gzip_magic = [2]u8{ 0x1f, 0x8b };
 /// Default max decompressed size: 1 GB (matches plain file read limit in run.zig)
 pub const DEFAULT_MAX_SIZE: usize = 1024 * 1024 * 1024;
 
+/// Returns true if `data` begins with the gzip magic header (0x1f 0x8b).
+pub fn isGzip(data: []const u8) bool {
+    return data.len >= gzip_magic.len and data[0] == gzip_magic[0] and data[1] == gzip_magic[1];
+}
+
+/// Decompress gzip bytes in memory with a custom size limit. Caller owns the returned slice.
+/// Supports multi-member / BGZF gzip streams and verifies CRC32 and ISIZE trailers.
+/// Non-gzip bytes are duplicated and returned unchanged.
+pub fn decompressSliceLimit(allocator: Allocator, data: []const u8, max_size: usize) ![]u8 {
+    if (!isGzip(data)) {
+        if (data.len > max_size) return error.StreamTooLong;
+        return allocator.dupe(u8, data);
+    }
+
+    var reader: std.Io.Reader = .fixed(data);
+    var window_buf: [flate.max_window_len]u8 = undefined;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    while (true) {
+        try readMember(allocator, &reader, &window_buf, &buf, max_size);
+        if (!try hasNextMember(&reader)) break;
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Decompress gzip bytes in memory using DEFAULT_MAX_SIZE. Caller owns the returned slice.
+pub fn decompressSlice(allocator: Allocator, data: []const u8) ![]u8 {
+    return decompressSliceLimit(allocator, data, DEFAULT_MAX_SIZE);
+}
+
 /// Decompress a gzip file. Caller owns the returned slice.
 pub fn readGzip(allocator: Allocator, path: []const u8) ![]u8 {
     return readGzipLimit(allocator, path, DEFAULT_MAX_SIZE);

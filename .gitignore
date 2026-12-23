@@ -7,6 +7,18 @@ zig-pkg/
 
 # Python
 __pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+python/.venv/
+python/dist/
+python/build/
+python/zhyd/libzhyd.dylib
+python/zhyd/libzhyd.so
+python/zhyd/zhyd.dll
+python/zhyd/zhyd
+python/zhyd/zhyd.exe
 
 # pixi environments
 .pixi/
