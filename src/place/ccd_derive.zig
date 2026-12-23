@@ -47,8 +47,8 @@ pub fn derivePlans(
     errdefer plans.deinit(allocator);
 
     for (component.atoms, 0..) |atom, atom_idx| {
-        // Skip non-hydrogen atoms
-        if (atom.element_symbol[0] != 'H') continue;
+        // Skip non-hydrogen atoms (avoid misclassifying Hg, Ho, Hf, He)
+        if (!isHydrogenSymbol(atom.element_symbol)) continue;
 
         // Skip if already present in model
         if (nameExists(atom.name, existing_atom_names)) continue;
@@ -107,16 +107,21 @@ fn nameExists(name: [4]u8, list: []const [4]u8) bool {
     return false;
 }
 
+/// True only for hydrogen/deuterium element symbols ("H ", "D "), never Hg/Ho/Hf/He.
+fn isHydrogenSymbol(sym: [2]u8) bool {
+    return (sym[0] == 'H' or sym[0] == 'D') and sym[1] == ' ';
+}
+
 /// Find the non-H atom bonded to this H atom.
 fn findBondedHeavyAtom(component: *const ccd.Component, h_idx: u16) ?u16 {
     for (component.bonds) |bond| {
         if (bond.atom_idx_1 == h_idx) {
             const other = bond.atom_idx_2;
-            if (component.atoms[other].element_symbol[0] != 'H') return other;
+            if (!isHydrogenSymbol(component.atoms[other].element_symbol)) return other;
         }
         if (bond.atom_idx_2 == h_idx) {
             const other = bond.atom_idx_1;
-            if (component.atoms[other].element_symbol[0] != 'H') return other;
+            if (!isHydrogenSymbol(component.atoms[other].element_symbol)) return other;
         }
     }
     return null;
@@ -139,7 +144,7 @@ fn heavyDegree(component: *const ccd.Component, atom_idx: u16) u8 {
     var deg: u8 = 0;
     for (component.bonds) |bond| {
         const ni = neighborOf(bond, atom_idx) orelse continue;
-        if (component.atoms[ni].element_symbol[0] != 'H') deg += 1;
+        if (!isHydrogenSymbol(component.atoms[ni].element_symbol)) deg += 1;
     }
     return deg;
 }
@@ -163,20 +168,21 @@ fn countTerminalOxygens(component: *const ccd.Component, center_idx: u16) AcidOx
 }
 
 /// If `o_idx` is a terminal, singly bonded oxygen of a carboxylic acid
-/// (C with another =O) or a sulfonic/sulfuric acid (S with two or more =O),
-/// return the index of the acid center. Phosphates are left alone: their
-/// second pKa is close to 7.
+/// (C with another =O), a sulfonic/sulfuric acid (S with two or more =O),
+/// or a phosphodiester (P with =O and a single terminal -OH, pKa ~ 1.5),
+/// return the index of the acid center.
 fn acidCenter(component: *const ccd.Component, o_idx: u16) ?u16 {
     if (!isElement(component.atoms[o_idx], "O")) return null;
     if (heavyDegree(component, o_idx) != 1) return null;
     for (component.bonds) |bond| {
         const ci = neighborOf(bond, o_idx) orelse continue;
         const center = component.atoms[ci];
-        if (center.element_symbol[0] == 'H') continue;
+        if (isHydrogenSymbol(center.element_symbol)) continue;
         if (bond.order != .single) return null;
         const oxy = countTerminalOxygens(component, ci);
         if (isElement(center, "C") and oxy.double >= 1) return ci;
         if (isElement(center, "S") and oxy.double >= 2) return ci;
+        if (isElement(center, "P") and oxy.double >= 1 and oxy.single == 1) return ci;
         return null;
     }
     return null;
@@ -188,7 +194,7 @@ fn acidGroupCenter(component: *const ccd.Component, o_idx: u16) ?u16 {
     if (heavyDegree(component, o_idx) != 1) return null;
     for (component.bonds) |bond| {
         const ci = neighborOf(bond, o_idx) orelse continue;
-        if (component.atoms[ci].element_symbol[0] == 'H') continue;
+        if (isHydrogenSymbol(component.atoms[ci].element_symbol)) continue;
         // The center is an acid when one of its singly bonded oxygens is.
         for (component.bonds) |cb| {
             const oi = neighborOf(cb, ci) orelse continue;
@@ -239,7 +245,7 @@ fn acidGroupIsCharged(component: *const ccd.Component, center_idx: u16, existing
         for (component.bonds) |ob| {
             const hi = neighborOf(ob, oi) orelse continue;
             const h = component.atoms[hi];
-            if (h.element_symbol[0] == 'H' and nameExists(h.name, existing_atom_names)) return false;
+            if (isHydrogenSymbol(h.element_symbol) and nameExists(h.name, existing_atom_names)) return false;
         }
     }
     return true;
@@ -258,9 +264,13 @@ fn isLonePairNitrogen(component: *const ccd.Component, idx: u16) bool {
     var has_arom = false;
     for (component.bonds) |bond| {
         const ni = neighborOf(bond, idx) orelse continue;
-        if (component.atoms[ni].element_symbol[0] == 'H') return false;
+        if (isHydrogenSymbol(component.atoms[ni].element_symbol)) return false;
         degree += 1;
         valence += bondValence(bond.order);
+        if (bond.aromatic) {
+            has_pi = true;
+            has_arom = true;
+        }
         switch (bond.order) {
             .double => has_pi = true,
             .aromatic, .delocalized => {
@@ -282,8 +292,8 @@ fn isLonePairNitrogen(component: *const ccd.Component, idx: u16) bool {
 
 /// Maximum valence for common elements; returns 0 for unknown/metals (skip check).
 fn maxValence(element_symbol: [2]u8) u8 {
-    const e0 = element_symbol[0];
-    const e1 = element_symbol[1];
+    const e0 = std.ascii.toUpper(element_symbol[0]);
+    const e1 = if (element_symbol[1] == ' ') ' ' else std.ascii.toLower(element_symbol[1]);
     if (e0 == 'H' and e1 == ' ') return 1;
     if (e0 == 'C' and e1 == ' ') return 4;
     if (e0 == 'C' and e1 == 'l') return 1;
@@ -291,6 +301,7 @@ fn maxValence(element_symbol: [2]u8) u8 {
     if (e0 == 'O' and e1 == ' ') return 2;
     if (e0 == 'S' and e1 == ' ') return 6;
     if (e0 == 'S' and e1 == 'e') return 2;
+    if (e0 == 'S' and e1 == 'i') return 4;
     if (e0 == 'P' and e1 == ' ') return 5;
     if (e0 == 'F' and e1 == ' ') return 1;
     if (e0 == 'B' and e1 == 'r') return 1;
@@ -322,7 +333,7 @@ fn countMissingNeighbors(component: *const ccd.Component, atom_idx: u16, existin
 
         if (neighbor_idx) |ni| {
             const neighbor = component.atoms[ni];
-            if (neighbor.element_symbol[0] != 'H' and !nameExists(neighbor.name, existing_atom_names)) {
+            if (!isHydrogenSymbol(neighbor.element_symbol) and !nameExists(neighbor.name, existing_atom_names)) {
                 missing += 1;
             }
         }
@@ -340,7 +351,7 @@ fn analyzeBonds(component: *const ccd.Component, atom_idx: u16, extra_bonds: u8,
         .h_neighbor_count = 0,
         .has_double = false,
         .has_triple = false,
-        .has_aromatic = false,
+        .has_aromatic = component.atoms[atom_idx].aromatic,
         .hybridization = .unknown,
     };
 
@@ -356,11 +367,12 @@ fn analyzeBonds(component: *const ccd.Component, atom_idx: u16, extra_bonds: u8,
         if (neighbor_idx) |ni| {
             info.total_bonds += 1;
             template_valence += bondValence(bond.order);
-            if (component.atoms[ni].element_symbol[0] == 'H') {
+            if (isHydrogenSymbol(component.atoms[ni].element_symbol)) {
                 info.h_neighbor_count += 1;
             } else {
                 info.heavy_neighbor_count += 1;
             }
+            if (bond.aromatic) info.has_aromatic = true;
             switch (bond.order) {
                 .double => info.has_double = true,
                 .triple => info.has_triple = true,
@@ -436,7 +448,7 @@ fn isConjugatedNitrogen(component: *const ccd.Component, atom_idx: u16, total_va
         for (component.bonds) |nb| {
             if (nb.atom_idx_1 != neighbor_idx and nb.atom_idx_2 != neighbor_idx) continue;
             if (nb.atom_idx_1 == atom_idx or nb.atom_idx_2 == atom_idx) continue;
-            if (nb.order == .double or nb.order == .aromatic or nb.order == .delocalized) return true;
+            if (nb.aromatic or nb.order == .double or nb.order == .aromatic or nb.order == .delocalized) return true;
         }
     }
     return false;
@@ -462,26 +474,36 @@ fn deriveSinglePlan(
     bond_info: BondInfo,
     existing_atom_names: []const [4]u8,
 ) ?PlacementPlan {
-    // Determine bond length from element type
-    const bond_len: f32 = switch (heavy_atom.element_symbol[0]) {
-        'O' => 0.97,
-        'N' => 1.02,
-        'S' => 1.33,
-        else => 1.10, // C-H default
-    };
+    // Determine bond length, atom type, and mover hint from full element symbol
+    // (avoiding matching Si as S, Se as S, etc.).
+    const is_o = isElement(heavy_atom, "O");
+    const is_n = isElement(heavy_atom, "N");
+    const is_s = isElement(heavy_atom, "S");
+    const is_se = isElement(heavy_atom, "SE") or isElement(heavy_atom, "Se");
+
+    const bond_len: f32 = if (is_o)
+        0.97
+    else if (is_n)
+        1.02
+    else if (is_s)
+        1.33
+    else if (is_se)
+        1.46
+    else if (bond_info.has_aromatic)
+        1.08
+    else
+        1.10; // C-H default
 
     // Determine atom type for the H
-    const atom_type: element_mod.AtomType = switch (heavy_atom.element_symbol[0]) {
-        'N', 'O', 'S' => .Hpol,
-        else => if (bond_info.has_aromatic) .Har else .H,
-    };
+    const atom_type: element_mod.AtomType = if (is_n or is_o or is_s or is_se)
+        .Hpol
+    else if (bond_info.has_aromatic)
+        .Har
+    else
+        .H;
 
     // Determine mover hint
-    const mover_hint: MoverHint = switch (heavy_atom.element_symbol[0]) {
-        'O' => .rotate,
-        'S' => .rotate,
-        else => .none,
-    };
+    const mover_hint: MoverHint = if (is_o or is_s or is_se) .rotate else .none;
 
     // Plan type selection uses fallback: when inter-residue extras inflate
     // heavy_neighbor_count beyond what findHeavyNeighborNamesFiltered can
@@ -538,7 +560,10 @@ fn deriveSinglePlan(
                     .angle = g.angle,
                     .dihedral = g.dihedral,
                     .atom_type = atom_type,
-                    .mover_hint = if (bond_info.h_neighbor_count >= 3) .rotate_methyl else mover_hint,
+                    .mover_hint = if (bond_info.h_neighbor_count >= 3)
+                        (if (is_n) .rotate_nh3 else .rotate_methyl)
+                    else
+                        mover_hint,
                 };
             }
             return null;
@@ -609,7 +634,7 @@ fn findHeavyNeighborNamesFiltered(component: *const ccd.Component, atom_idx: u16
             null;
 
         if (neighbor_idx) |ni| {
-            if (component.atoms[ni].element_symbol[0] != 'H') {
+            if (!isHydrogenSymbol(component.atoms[ni].element_symbol)) {
                 // Skip atoms not present in model (e.g. leaving atoms)
                 if (existing_atom_names) |names| {
                     if (!nameExists(component.atoms[ni].name, names)) continue;
@@ -650,7 +675,7 @@ fn findSecondReferenceFiltered(component: *const ccd.Component, heavy_idx: u16, 
             null;
 
         if (neighbor_idx) |ni| {
-            if (ni != heavy_idx and component.atoms[ni].element_symbol[0] != 'H') {
+            if (ni != heavy_idx and !isHydrogenSymbol(component.atoms[ni].element_symbol)) {
                 if (existing_atom_names) |names| {
                     if (!nameExists(component.atoms[ni].name, names)) continue;
                 }
@@ -715,7 +740,7 @@ fn hRank(component: *const ccd.Component, heavy_idx: u16, h_name: [4]u8) usize {
         const ni: ?u16 = if (bond.atom_idx_1 == heavy_idx) bond.atom_idx_2 else if (bond.atom_idx_2 == heavy_idx) bond.atom_idx_1 else null;
         const idx = ni orelse continue;
         const a = component.atoms[idx];
-        if (a.element_symbol[0] != 'H') continue;
+        if (!isHydrogenSymbol(a.element_symbol)) continue;
         if (std.mem.eql(u8, &a.name, &h_name)) return k;
         k += 1;
     }

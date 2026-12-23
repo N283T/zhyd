@@ -441,10 +441,13 @@ pub fn executePlan(mdl: *Model, res: Residue, res_idx: u32, plan: *const standar
         },
 
         .h2xr2 => {
-            // connected[0]=center, connected[1]=reference neighbor
+            // connected[0]=center, connected[1]=reference neighbor, optional connected[2]=second neighbor
             const center_pos = base_atom.pos;
             const n1_pos = findAtomPos(mdl, res, plan.connected[1], target_altloc) orelse return .missing_ref;
-            const n2_pos = (if (bonds) |b|
+            const has_explicit_n2 = !std.mem.eql(u8, &plan.connected[2], &.{ ' ', ' ', ' ', ' ' });
+            const n2_pos = (if (has_explicit_n2)
+                findAtomPos(mdl, res, plan.connected[2], target_altloc)
+            else if (bonds) |b|
                 findBondedNeighbor(mdl, res, b, plan.connected[0], plan.connected[1], target_altloc)
             else
                 findOtherNeighbor(mdl, res, plan.connected[0], plan.connected[1], target_altloc)) orelse return .missing_ref;
@@ -471,15 +474,19 @@ pub fn executePlan(mdl: *Model, res: Residue, res_idx: u32, plan: *const standar
             // Only matches " H  " (single amide H), not " H1 "/" H2 "/" H3 " (N-terminal NH3+).
             if (isBackboneAmideH(plan)) {
                 if (findPrevResAtomPos(mdl, res_idx, .{ ' ', 'C', ' ', ' ' }, target_altloc)) |prev_c_pos| {
-                    const h_pos = geometry.placeHXR2Planar(
-                        a1_pos.cast(f64),
-                        prev_c_pos.cast(f64),
-                        a2_pos.cast(f64),
-                        effective_bond_len,
-                        0.0,
-                    );
-                    try appendHydrogen(mdl, h_pos.cast(f32), plan, res_idx, meta);
-                    return .placed;
+                    // Only use C(i-1) if it is within peptide-bond range (< 2.2 A),
+                    // guarding against unmarked chain breaks or missing residues.
+                    if (prev_c_pos.distance(a1_pos) < 2.2) {
+                        const h_pos = geometry.placeHXR2Planar(
+                            a1_pos.cast(f64),
+                            prev_c_pos.cast(f64),
+                            a2_pos.cast(f64),
+                            effective_bond_len,
+                            0.0,
+                        );
+                        try appendHydrogen(mdl, h_pos.cast(f32), plan, res_idx, meta);
+                        return .placed;
+                    }
                 }
                 // No previous C available: first residue, chain break, or missing atom.
                 // Fall through to dihedral-based placement as degraded fallback.

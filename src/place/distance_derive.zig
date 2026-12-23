@@ -340,15 +340,19 @@ const PromotionCandidate = struct {
     dist: f32,
 };
 
-/// Effective maximum valence considering hypervalent P(V)/S(VI) environments.
+/// Effective maximum valence considering hypervalent P(V)/S(IV)/S(VI) environments.
 fn effectiveMaxValence(symbol: [2]u8, bonds: []const CompBond, idx: usize) u8 {
+    var deg: u8 = 0;
+    for (bonds) |b| {
+        if (b.atom_idx_1 == idx or b.atom_idx_2 == idx) deg += 1;
+    }
     if (symbol[0] == 'S' and symbol[1] == ' ') {
-        var deg: u8 = 0;
-        for (bonds) |b| {
-            if (b.atom_idx_1 == idx or b.atom_idx_2 == idx) deg += 1;
-        }
-        if (deg >= 3) return 6; // S(IV)/S(VI), e.g., sulfone/sulfonamide/sulfate
+        if (deg >= 4) return 6; // sulfone/sulfonamide/sulfate
+        if (deg == 3) return 4; // sulfoxide
         return 2;
+    }
+    if (symbol[0] == 'P' and symbol[1] == ' ') {
+        return if (deg >= 4) 5 else 3; // phosphate/phosphonate vs phosphine
     }
     return maxValence(symbol);
 }
@@ -389,16 +393,62 @@ fn lengthSupportsDoubleBond(sym1: [2]u8, sym2: [2]u8, dist: f32) bool {
     return dist <= 0.90 * (symbolCovalentRadius(sym1) + symbolCovalentRadius(sym2));
 }
 
-/// Iteratively promote single bonds to double where both endpoints are
+/// Return true if the observed bond length is consistent with a triple bond
+/// (nitrile C≡N ~1.15 Å or alkyne C≡C ~1.20 Å).
+fn lengthSupportsTripleBond(sym1: [2]u8, sym2: [2]u8, dist: f32) bool {
+    const a_c = sym1[0] == 'C' and sym1[1] == ' ';
+    const b_c = sym2[0] == 'C' and sym2[1] == ' ';
+    const a_n = sym1[0] == 'N' and sym1[1] == ' ';
+    const b_n = sym2[0] == 'N' and sym2[1] == ' ';
+    if ((a_c and b_n) or (a_n and b_c)) return dist <= 1.19;
+    if (a_c and b_c) return dist <= 1.23;
+    return false;
+}
+
+fn atomDegree(bonds: []const CompBond, idx: usize) u8 {
+    var deg: u8 = 0;
+    for (bonds) |b| {
+        if (b.atom_idx_1 == idx or b.atom_idx_2 == idx) deg += 1;
+    }
+    return deg;
+}
+
+fn hasMultipleBond(bonds: []const CompBond, idx: usize) bool {
+    for (bonds) |b| {
+        if (b.atom_idx_1 == idx or b.atom_idx_2 == idx) {
+            if (b.order == .double or b.order == .triple) return true;
+        }
+    }
+    return false;
+}
+
+/// Iteratively promote single bonds to triple/double where both endpoints are
 /// under-valent and the observed bond length supports a multiple bond.
-/// Promotes highest-priority bonds first (C=O > C=N > C=C), breaking ties
-/// by shortest bond distance.
+/// Promotes triple bonds (C≡N, C≡C) first, then double bonds in priority order
+/// (C=O > C=N > C=C), preventing cumulated `=C=C=` allenes on aromatic rings.
 fn promoteBondOrders(
     allocator: std.mem.Allocator,
     atoms: []CompAtom,
     bonds: []CompBond,
     bond_dists: []const f32,
 ) !void {
+    // Phase 1: promote linear triple bonds (nitriles, alkynes).
+    for (bonds, 0..) |*b, bi| {
+        if (b.order != .single) continue;
+        const idx1: usize = b.atom_idx_1;
+        const idx2: usize = b.atom_idx_2;
+        if (!lengthSupportsTripleBond(atoms[idx1].element_symbol, atoms[idx2].element_symbol, bond_dists[bi])) continue;
+        if (atomDegree(bonds, idx1) > 2 or atomDegree(bonds, idx2) > 2) continue;
+        const mv1 = effectiveMaxValence(atoms[idx1].element_symbol, bonds, idx1);
+        const mv2 = effectiveMaxValence(atoms[idx2].element_symbol, bonds, idx2);
+        const cv1 = currentValence(bonds, idx1);
+        const cv2 = currentValence(bonds, idx2);
+        if (cv1 + 2 <= mv1 and cv2 + 2 <= mv2) {
+            b.order = .triple;
+        }
+    }
+
+    // Phase 2: promote double bonds.
     var candidates = std.ArrayListUnmanaged(PromotionCandidate).empty;
     defer candidates.deinit(allocator);
 
@@ -429,8 +479,17 @@ fn promoteBondOrders(
         const idx1: usize = b.atom_idx_1;
         const idx2: usize = b.atom_idx_2;
 
-        const mv1 = effectiveMaxValence(atoms[idx1].element_symbol, bonds, idx1);
-        const mv2 = effectiveMaxValence(atoms[idx2].element_symbol, bonds, idx2);
+        // Avoid cumulated C=C=C allenes on aromatic rings: a C-C bond is not
+        // promoted when either carbon already carries a multiple bond.
+        const sym1 = atoms[idx1].element_symbol;
+        const sym2 = atoms[idx2].element_symbol;
+        const is_cc = (sym1[0] == 'C' and sym1[1] == ' ') and (sym2[0] == 'C' and sym2[1] == ' ');
+        if (is_cc and (hasMultipleBond(bonds, idx1) or hasMultipleBond(bonds, idx2))) {
+            continue;
+        }
+
+        const mv1 = effectiveMaxValence(sym1, bonds, idx1);
+        const mv2 = effectiveMaxValence(sym2, bonds, idx2);
         const cv1 = currentValence(bonds, idx1);
         const cv2 = currentValence(bonds, idx2);
 
@@ -873,6 +932,64 @@ test "bond order promotion: C–O preferred over C–N (priority ordering)" {
         }
     }
     try testing.expectEqual(@as(usize, 2), n_double);
+}
+
+test "benzene ring promotes alternating Kekule bonds and places 6 aromatic H" {
+    // Regular hexagon with 1.39 A C-C edges (radius = 1.39 A)
+    const r: f32 = 1.39;
+    var entries: [6]TestAtomDesc = undefined;
+    const names = [_][]const u8{ "C1", "C2", "C3", "C4", "C5", "C6" };
+    for (0..6) |k| {
+        const theta = @as(f32, @floatFromInt(k)) * std.math.pi / 3.0;
+        entries[k] = .{ .name = names[k], .elem = .C, .x = r * @cos(theta), .y = r * @sin(theta), .z = 0.0 };
+    }
+    var mdl = try buildModel(testing.allocator, &entries);
+    defer mdl.deinit();
+    var res = Residue{ .atom_start = 0, .atom_end = 6 };
+    res.setCompId("BNZ");
+
+    const comp = (try deriveComponentFromCoordinates(testing.allocator, &mdl, res)).?;
+    defer {
+        testing.allocator.free(comp.atoms);
+        testing.allocator.free(comp.bonds);
+        testing.allocator.free(comp.comp_id);
+        testing.allocator.free(comp.comp_type);
+    }
+
+    var n_double: usize = 0;
+    for (comp.bonds) |b| {
+        if (b.order == .double) n_double += 1;
+    }
+    // Alternating Kekule ring: 3 double bonds + 6 synthetic H (12 atoms total).
+    try testing.expectEqual(@as(usize, 3), n_double);
+    try testing.expectEqual(@as(usize, 12), comp.atoms.len);
+}
+
+test "nitrile C-N bond promoted to triple bond" {
+    const entries = [_]TestAtomDesc{
+        .{ .name = "C1", .elem = .C, .x = 0.0, .y = 0.0, .z = 0.0 },
+        .{ .name = "C2", .elem = .C, .x = 1.46, .y = 0.0, .z = 0.0 },
+        .{ .name = "N1", .elem = .N, .x = 2.61, .y = 0.0, .z = 0.0 }, // 1.15 A nitrile
+    };
+    var mdl = try buildModel(testing.allocator, &entries);
+    defer mdl.deinit();
+    var res = Residue{ .atom_start = 0, .atom_end = 3 };
+    res.setCompId("ACN");
+
+    const comp = (try deriveComponentFromCoordinates(testing.allocator, &mdl, res)).?;
+    defer {
+        testing.allocator.free(comp.atoms);
+        testing.allocator.free(comp.bonds);
+        testing.allocator.free(comp.comp_id);
+        testing.allocator.free(comp.comp_type);
+    }
+    var n_triple: usize = 0;
+    for (comp.bonds) |b| {
+        if (b.order == .triple) n_triple += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n_triple);
+    // Acetonitrile CH3-C#N: 3 heavy + 3 methyl H = 6 atoms
+    try testing.expectEqual(@as(usize, 6), comp.atoms.len);
 }
 
 test "elementSymbolFromType covers all non-metal elements" {

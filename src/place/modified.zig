@@ -132,7 +132,7 @@ const cso_plans = [_]PlacementPlan{
 };
 
 // ===========================================================================
-// PCA: Pyroglutamic acid (parent: GLU, cyclized N-CD, no backbone H)
+// PCA: Pyroglutamic acid (parent: GLU, cyclized N-CD lactam, ring amide H)
 // ===========================================================================
 
 const pca_plans = [_]PlacementPlan{
@@ -141,7 +141,14 @@ const pca_plans = [_]PlacementPlan{
     h2xr2(" HB3", " CB ", " CA ", -120.0),
     h2xr2(" HG2", " CG ", " CB ", 120.0),
     h2xr2(" HG3", " CG ", " CB ", -120.0),
-    // No backbone H — N is in the pyrrolidone ring (bonded to CD)
+    // Lactam ring amide N-H (N is bonded to CA and CD in the 5-oxoproline ring)
+    PlacementPlan{
+        .h_name = n(" H  "),
+        .placement_type = .hxr2_planar,
+        .connected = .{ n(" CA "), n(" CD "), blank },
+        .bond_len = 1.02,
+        .atom_type = .Hpol,
+    },
 };
 
 // ===========================================================================
@@ -191,7 +198,7 @@ test "plan counts" {
     try std.testing.expectEqual(@as(usize, 4), getPlans("SEP").?.len);
     try std.testing.expectEqual(@as(usize, 6), getPlans("TPO").?.len);
     try std.testing.expectEqual(@as(usize, 5), getPlans("CSO").?.len);
-    try std.testing.expectEqual(@as(usize, 5), getPlans("PCA").?.len);
+    try std.testing.expectEqual(@as(usize, 6), getPlans("PCA").?.len);
     try std.testing.expectEqual(@as(usize, 8), getPlans("PTR").?.len);
 }
 
@@ -226,12 +233,18 @@ test "CSO has OH rotator on OD" {
     try std.testing.expect(found_hd);
 }
 
-test "PCA has no backbone H" {
+test "PCA has lactam ring amide H" {
     const plans = getPlans("PCA").?;
+    var found_h = false;
     for (plans) |p| {
         const h = std.mem.trim(u8, &p.h_name, " ");
-        try std.testing.expect(!std.mem.eql(u8, h, "H"));
+        if (std.mem.eql(u8, h, "H")) {
+            found_h = true;
+            try std.testing.expectEqual(PlacementType.hxr2_planar, p.placement_type);
+            try std.testing.expectEqual(element.AtomType.Hpol, p.atom_type);
+        }
     }
+    try std.testing.expect(found_h);
 }
 
 test "SEP, TPO, PTR have no phosphate or hydroxyl OH H" {

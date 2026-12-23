@@ -4,8 +4,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+threadlocal var tls_threaded: std.Io.Threaded = .init_single_threaded;
+
 fn defaultIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+    return tls_threaded.io();
 }
 const zhyd = @import("root.zig");
 const run_mod = zhyd.run;
@@ -101,12 +103,14 @@ pub const BatchResult = struct {
 // ---------------------------------------------------------------------------
 
 fn isStructureFile(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".cif") or
-        std.mem.endsWith(u8, name, ".cif.gz") or
-        std.mem.endsWith(u8, name, ".pdb") or
-        std.mem.endsWith(u8, name, ".pdb.gz") or
-        std.mem.endsWith(u8, name, ".ent") or
-        std.mem.endsWith(u8, name, ".ent.gz");
+    const stem = if (std.ascii.endsWithIgnoreCase(name, ".gz"))
+        name[0 .. name.len - 3]
+    else
+        name;
+    return std.ascii.endsWithIgnoreCase(stem, ".cif") or
+        std.ascii.endsWithIgnoreCase(stem, ".mmcif") or
+        std.ascii.endsWithIgnoreCase(stem, ".pdb") or
+        std.ascii.endsWithIgnoreCase(stem, ".ent");
 }
 
 pub fn scanDirectory(allocator: Allocator, dir_path: []const u8) ![][]const u8 {
@@ -122,9 +126,13 @@ pub fn scanDirectory(allocator: Allocator, dir_path: []const u8) ![][]const u8 {
 
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
-        if (entry.kind != .file) continue;
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (!isStructureFile(entry.name)) continue;
+        if (entry.kind == .sym_link) {
+            const st = dir.statFile(io, entry.name, .{}) catch continue;
+            if (st.kind != .file) continue;
+        }
         const owned = try allocator.dupe(u8, entry.name);
         try names.append(allocator, owned);
     }
@@ -169,7 +177,7 @@ fn processFileInBatch(
     // Use only the basename to prevent directory traversal via crafted filenames.
     const safe_filename = std.fs.path.basename(filename);
     // Determine output filename: strip .gz if present, re-add if gzip_output requested.
-    const base_name = if (std.mem.endsWith(u8, safe_filename, ".gz"))
+    const base_name = if (std.ascii.endsWithIgnoreCase(safe_filename, ".gz"))
         safe_filename[0 .. safe_filename.len - 3]
     else
         safe_filename;
@@ -591,13 +599,17 @@ pub fn run(allocator: Allocator, config: BatchConfig) !void {
         return error.NoFilesFound;
     }
 
-    std.debug.print("Found {d} structure files in '{s}'\n", .{ files.len, config.input_dir });
+    if (!config.quiet) {
+        std.debug.print("Found {d} structure files in '{s}'\n", .{ files.len, config.input_dir });
+    }
 
-    // 3. Determine output directory
+    // 3. Determine output directory (strip trailing slashes so "dir/" -> "dir_reduced")
     const output_dir: []const u8 = if (config.output_dir) |od|
         od
     else blk: {
-        const default = try allocator.print("{s}_reduced", .{config.input_dir});
+        const trimmed = std.mem.trimEnd(u8, config.input_dir, "/\\");
+        const base = if (trimmed.len > 0) trimmed else config.input_dir;
+        const default = try allocator.print("{s}_reduced", .{base});
         break :blk default;
     };
     defer if (config.output_dir == null) allocator.free(output_dir);

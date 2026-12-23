@@ -6,8 +6,10 @@
 
 const std = @import("std");
 
+threadlocal var tls_threaded: std.Io.Threaded = .init_single_threaded;
+
 fn defaultIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+    return tls_threaded.io();
 }
 
 pub const Stage = enum {

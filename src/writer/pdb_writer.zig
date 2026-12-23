@@ -114,8 +114,8 @@ fn writeAtomLine(
         try writer.writeAll("ATOM  ");
     }
 
-    // cols 7-11: serial (right-justified, 5 chars)
-    try writer.print("{d:>5}", .{serial});
+    // cols 7-11: serial (right-justified, fixed 5 chars; wrap mod 100000 to prevent column shift)
+    try writer.print("{d:>5}", .{serial % 100000});
 
     // col 12: space
     try writer.writeByte(' ');
@@ -205,8 +205,8 @@ fn writeTerLine(
     // cols 1-6: "TER   "
     try writer.writeAll("TER   ");
 
-    // cols 7-11: serial (right-justified, 5 chars)
-    try writer.print("{d:>5}", .{serial});
+    // cols 7-11: serial (right-justified, fixed 5 chars; wrap mod 100000 to prevent column shift)
+    try writer.print("{d:>5}", .{serial % 100000});
 
     // cols 12-17: spaces (6 chars)
     try writer.writeAll("      ");
@@ -249,11 +249,13 @@ fn chainId(chain: Chain) u8 {
     return s[0];
 }
 
-/// Write a residue number right-aligned in 4 columns. Zig's `{d:>4}` prints
-/// a plus sign on positive signed integers, which breaks the resSeq field.
+/// Write a residue number right-aligned in exactly 4 columns. Zig's `{d:>4}` prints
+/// a plus sign on positive signed integers, which breaks the resSeq field; values
+/// outside [-999, 9999] are wrapped/clamped so subsequent fixed columns never shift.
 fn writeResSeq(writer: anytype, seq: i32) !void {
+    const fitted: i32 = if (seq > 9999) @mod(seq, 10000) else if (seq < -999) -999 else seq;
     var buf: [12]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d}", .{seq}) catch unreachable;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{fitted}) catch unreachable;
     try writer.splatByteAll(' ', 4 -| text.len);
     try writer.writeAll(text);
 }

@@ -96,6 +96,9 @@ const AtomColIdx = struct {
     x_ideal: ?usize = null,
     y_ideal: ?usize = null,
     z_ideal: ?usize = null,
+    x_model: ?usize = null,
+    y_model: ?usize = null,
+    z_model: ?usize = null,
     aromatic: ?usize = null,
 };
 
@@ -112,6 +115,15 @@ const Builder = struct {
     comp_type: []const u8 = "", // slice into source
     atoms: std.ArrayListUnmanaged(CompAtom) = .empty,
     bonds: std.ArrayListUnmanaged(CompBond) = .empty,
+    // Single-row key-value pair accumulators (used for 1-atom ions and 1-bond entries).
+    pair_atom: CompAtom = .{},
+    has_pair_atom: bool = false,
+    pair_has_ideal: [3]bool = .{ false, false, false },
+    pair_model_xyz: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    pair_bond_a1: ?[]const u8 = null,
+    pair_bond_a2: ?[]const u8 = null,
+    pair_bond_order: BondOrder = .single,
+    pair_bond_aromatic: bool = false,
 
     fn deinit(self: *Builder) void {
         self.atoms.deinit(self.allocator);
@@ -123,6 +135,43 @@ const Builder = struct {
         self.comp_type = "";
         self.atoms.clearRetainingCapacity();
         self.bonds.clearRetainingCapacity();
+        self.resetPairs();
+    }
+
+    fn resetPairs(self: *Builder) void {
+        self.pair_atom = .{};
+        self.has_pair_atom = false;
+        self.pair_has_ideal = .{ false, false, false };
+        self.pair_model_xyz = .{ 0.0, 0.0, 0.0 };
+        self.pair_bond_a1 = null;
+        self.pair_bond_a2 = null;
+        self.pair_bond_order = .single;
+        self.pair_bond_aromatic = false;
+    }
+
+    fn flushPairs(self: *Builder) !void {
+        if (self.has_pair_atom and self.pair_atom.name_len > 0) {
+            if (!self.pair_has_ideal[0]) self.pair_atom.ideal_x = self.pair_model_xyz[0];
+            if (!self.pair_has_ideal[1]) self.pair_atom.ideal_y = self.pair_model_xyz[1];
+            if (!self.pair_has_ideal[2]) self.pair_atom.ideal_z = self.pair_model_xyz[2];
+            try self.atoms.append(self.allocator, self.pair_atom);
+            self.pair_atom = .{};
+            self.has_pair_atom = false;
+        }
+        if (self.pair_bond_a1 != null and self.pair_bond_a2 != null) {
+            const idx1 = self.findAtom(self.pair_bond_a1.?);
+            const idx2 = self.findAtom(self.pair_bond_a2.?);
+            if (idx1 != null and idx2 != null) {
+                try self.bonds.append(self.allocator, CompBond{
+                    .atom_idx_1 = idx1.?,
+                    .atom_idx_2 = idx2.?,
+                    .order = self.pair_bond_order,
+                    .aromatic = self.pair_bond_aromatic,
+                });
+            }
+            self.pair_bond_a1 = null;
+            self.pair_bond_a2 = null;
+        }
     }
 
     /// Find atom index by name. Returns null if not found.
@@ -137,6 +186,7 @@ const Builder = struct {
 
     /// Flush current component into dict. Only stores if comp_id is set and atoms exist.
     fn flush(self: *Builder, dict: *ComponentDict) !void {
+        try self.flushPairs();
         const id = self.comp_id orelse return;
         if (self.atoms.items.len == 0) return;
 
@@ -225,18 +275,65 @@ pub fn parseComponentDict(allocator: Allocator, source: []const u8) !ComponentDi
 
             .tag => {
                 const tag = token.text(source);
-                if (tagEq(tag, "_chem_comp.type")) {
-                    const val = tok.next();
-                    if (val.type == .value) {
-                        builder.comp_type = val.text(source);
+                const val = tok.next();
+                if (val.type == .value) {
+                    const vtext = val.text(source);
+                    if (tagEq(tag, "_chem_comp.type")) {
+                        builder.comp_type = vtext;
+                    } else if (tag.len >= 16 and std.ascii.startsWithIgnoreCase(tag, "_chem_comp_atom.")) {
+                        builder.has_pair_atom = true;
+                        if (tagEq(tag, "_chem_comp_atom.atom_id")) {
+                            const s = cif.asString(vtext);
+                            const len = @min(s.len, 4);
+                            builder.pair_atom.name = .{ ' ', ' ', ' ', ' ' };
+                            builder.pair_atom.name_len = @intCast(len);
+                            @memcpy(builder.pair_atom.name[0..len], s[0..len]);
+                        } else if (tagEq(tag, "_chem_comp_atom.type_symbol")) {
+                            setElement(&builder.pair_atom, cif.asString(vtext));
+                        } else if (tagEq(tag, "_chem_comp_atom.charge")) {
+                            builder.pair_atom.charge = cif.value.asIntOr(i8, vtext, 0);
+                        } else if (tagEq(tag, "_chem_comp_atom.pdbx_leaving_atom_flag")) {
+                            builder.pair_atom.leaving = std.ascii.eqlIgnoreCase(vtext, "Y");
+                        } else if (tagEq(tag, "_chem_comp_atom.pdbx_aromatic_flag")) {
+                            builder.pair_atom.aromatic = std.ascii.eqlIgnoreCase(vtext, "Y");
+                        } else if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_x_ideal")) {
+                            if (cif.asFloat(vtext)) |f| {
+                                builder.pair_atom.ideal_x = f;
+                                builder.pair_has_ideal[0] = true;
+                            }
+                        } else if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_y_ideal")) {
+                            if (cif.asFloat(vtext)) |f| {
+                                builder.pair_atom.ideal_y = f;
+                                builder.pair_has_ideal[1] = true;
+                            }
+                        } else if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_z_ideal")) {
+                            if (cif.asFloat(vtext)) |f| {
+                                builder.pair_atom.ideal_z = f;
+                                builder.pair_has_ideal[2] = true;
+                            }
+                        } else if (tagEq(tag, "_chem_comp_atom.model_Cartn_x")) {
+                            builder.pair_model_xyz[0] = cif.asFloatOr(vtext, 0.0);
+                        } else if (tagEq(tag, "_chem_comp_atom.model_Cartn_y")) {
+                            builder.pair_model_xyz[1] = cif.asFloatOr(vtext, 0.0);
+                        } else if (tagEq(tag, "_chem_comp_atom.model_Cartn_z")) {
+                            builder.pair_model_xyz[2] = cif.asFloatOr(vtext, 0.0);
+                        }
+                    } else if (tag.len >= 16 and std.ascii.startsWithIgnoreCase(tag, "_chem_comp_bond.")) {
+                        if (tagEq(tag, "_chem_comp_bond.atom_id_1")) {
+                            builder.pair_bond_a1 = cif.asString(vtext);
+                        } else if (tagEq(tag, "_chem_comp_bond.atom_id_2")) {
+                            builder.pair_bond_a2 = cif.asString(vtext);
+                        } else if (tagEq(tag, "_chem_comp_bond.value_order")) {
+                            builder.pair_bond_order = BondOrder.fromString(vtext);
+                        } else if (tagEq(tag, "_chem_comp_bond.pdbx_aromatic_flag")) {
+                            builder.pair_bond_aromatic = std.ascii.eqlIgnoreCase(vtext, "Y");
+                        }
                     }
-                } else {
-                    // Consume the value following any other lone tag
-                    _ = tok.next();
                 }
             },
 
             .loop => {
+                try builder.flushPairs();
                 pending = try parseLoop(&tok, source, &builder);
             },
 
@@ -285,6 +382,9 @@ fn parseLoop(tok: *Tokenizer, source: []const u8, builder: *Builder) !Token {
             if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_x_ideal")) atom_cols.x_ideal = i;
             if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_y_ideal")) atom_cols.y_ideal = i;
             if (tagEq(tag, "_chem_comp_atom.pdbx_model_cartn_z_ideal")) atom_cols.z_ideal = i;
+            if (tagEq(tag, "_chem_comp_atom.model_Cartn_x")) atom_cols.x_model = i;
+            if (tagEq(tag, "_chem_comp_atom.model_Cartn_y")) atom_cols.y_model = i;
+            if (tagEq(tag, "_chem_comp_atom.model_Cartn_z")) atom_cols.z_model = i;
         }
     } else if (kind == .bond) {
         for (tags.items, 0..) |tag, i| {
@@ -374,15 +474,12 @@ fn processAtomRow(builder: *Builder, row: []const []const u8, cols: AtomColIdx) 
         }
     }
 
-    if (cols.x_ideal) |c| {
-        if (c < row.len) atom.ideal_x = cif.asFloatOr(row[c], 0.0);
-    }
-    if (cols.y_ideal) |c| {
-        if (c < row.len) atom.ideal_y = cif.asFloatOr(row[c], 0.0);
-    }
-    if (cols.z_ideal) |c| {
-        if (c < row.len) atom.ideal_z = cif.asFloatOr(row[c], 0.0);
-    }
+    const ideal_x = if (cols.x_ideal) |c| (if (c < row.len) cif.asFloat(row[c]) else null) else null;
+    const ideal_y = if (cols.y_ideal) |c| (if (c < row.len) cif.asFloat(row[c]) else null) else null;
+    const ideal_z = if (cols.z_ideal) |c| (if (c < row.len) cif.asFloat(row[c]) else null) else null;
+    atom.ideal_x = ideal_x orelse if (cols.x_model) |c| (if (c < row.len) cif.asFloatOr(row[c], 0.0) else 0.0) else 0.0;
+    atom.ideal_y = ideal_y orelse if (cols.y_model) |c| (if (c < row.len) cif.asFloatOr(row[c], 0.0) else 0.0) else 0.0;
+    atom.ideal_z = ideal_z orelse if (cols.z_model) |c| (if (c < row.len) cif.asFloatOr(row[c], 0.0) else 0.0) else 0.0;
 
     try builder.atoms.append(builder.allocator, atom);
 }
@@ -512,4 +609,37 @@ test "comp_type stored correctly" {
     const atp = dict.get("ATP");
     try testing.expect(atp != null);
     try testing.expectEqualStrings("non-polymer", atp.?.comp_type);
+}
+
+test "parse single-atom ion and single-bond component in pair form" {
+    const source =
+        \\data_ZN
+        \\_chem_comp.type 'NON-POLYMER'
+        \\_chem_comp_atom.atom_id ZN
+        \\_chem_comp_atom.type_symbol ZN
+        \\_chem_comp_atom.charge 2
+        \\_chem_comp_atom.pdbx_leaving_atom_flag N
+        \\data_OH
+        \\_chem_comp.type 'NON-POLYMER'
+        \\loop_
+        \\_chem_comp_atom.atom_id
+        \\_chem_comp_atom.type_symbol
+        \\_chem_comp_atom.charge
+        \\O O -1
+        \\H H 0
+        \\_chem_comp_bond.atom_id_1 O
+        \\_chem_comp_bond.atom_id_2 H
+        \\_chem_comp_bond.value_order SING
+        \\_chem_comp_bond.pdbx_aromatic_flag N
+    ;
+    var dict = try parseComponentDict(std.testing.allocator, source);
+    defer dict.deinit();
+
+    const zn = dict.get("ZN") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), zn.atoms.len);
+    try testing.expectEqual(@as(i8, 2), zn.atoms[0].charge);
+
+    const oh = dict.get("OH") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), oh.atoms.len);
+    try testing.expectEqual(@as(usize, 1), oh.bonds.len);
 }
