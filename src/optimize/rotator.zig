@@ -199,6 +199,7 @@ pub fn generateFineOrientations(
 
     const center_pos = atoms[ci].pos;
     const axis_dir = center_pos.sub(atoms[ai].pos);
+    if (axis_dir.dot(axis_dir) < 1e-12) return try allocator.alloc(Orientation, 0);
 
     // Determine base angle from coarse_best_idx
     const base_angle: f32 = switch (m.kind) {
@@ -232,13 +233,16 @@ pub fn generateFineOrientations(
         allocator.free(result);
     }
 
+    // Preserve NH3+ staggered preference: any non-staggered fine angle keeps the 0.05 penalty.
+    const fine_penalty: f32 = if (m.kind == .nh3_rotator) 0.05 else 0.0;
+
     for (0..n_offsets) |i| {
         const angle = base_angle + offsets_buf[i];
         const positions = try allocator.alloc(Vec3(f32), n_atoms);
         for (0..n_atoms) |j| {
             positions[j] = math_mod.rotateAroundAxis(f32, original_positions[j], center_pos, axis_dir, angle);
         }
-        result[i] = .{ .positions = positions, .penalty = 0.0 };
+        result[i] = .{ .positions = positions, .penalty = fine_penalty };
         allocated += 1;
     }
 

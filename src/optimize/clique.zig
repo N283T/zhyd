@@ -49,21 +49,27 @@ pub fn buildInteractionGraph(
         allocator.free(adj_lists);
     }
 
-    // Every position a mover atom can take, with its owner and radius.
+    // Every position a mover atom can take, with its owner, radius, and altloc.
+    // Fixed movers cannot change orientation, so they never couple neighbors.
     var points = std.ArrayListUnmanaged(Vec3(f32)).empty;
     defer points.deinit(allocator);
     var owner = std.ArrayListUnmanaged(u32).empty;
     defer owner.deinit(allocator);
     var radius = std.ArrayListUnmanaged(f32).empty;
     defer radius.deinit(allocator);
+    var altlocs = std.ArrayListUnmanaged(u8).empty;
+    defer altlocs.deinit(allocator);
     var max_radius: f32 = 0;
     for (movers, 0..) |m, mi| {
+        if (m.is_fixed) continue;
         for (m.atom_indices, 0..) |ai, j| {
+            if (ai == Mover.ABSENT_IDX) continue;
             const r = atoms[ai].vdw_radius;
+            const alt = atoms[ai].altloc;
             max_radius = @max(max_radius, r);
-            try appendPoint(allocator, &points, &owner, &radius, atoms[ai].pos, @intCast(mi), r);
+            try appendPoint(allocator, &points, &owner, &radius, &altlocs, atoms[ai].pos, @intCast(mi), r, alt);
             for (m.orientations) |o| {
-                try appendPoint(allocator, &points, &owner, &radius, o.positions[j], @intCast(mi), r);
+                try appendPoint(allocator, &points, &owner, &radius, &altlocs, o.positions[j], @intCast(mi), r, alt);
             }
         }
     }
@@ -87,6 +93,7 @@ pub fn buildInteractionGraph(
     // the point being visited.
     for (points.items, 0..) |p, pi| {
         const a = owner.items[pi];
+        const alt_a = altlocs.items[pi];
         candidates.clearRetainingCapacity();
         if (cell_list) |cl| {
             try cl.neighborsInRadius(p, radius.items[pi] + max_radius + contact_margin, &candidates, allocator, points.items);
@@ -97,6 +104,7 @@ pub fn buildInteractionGraph(
         for (candidates.items) |qi| {
             const b = owner.items[qi];
             if (b <= a or stamp[b] == a + 1) continue;
+            if (!mover_mod.altlocCompatible(alt_a, altlocs.items[qi])) continue;
             const reach = radius.items[pi] + radius.items[qi] + contact_margin;
             const d = p.sub(points.items[qi]);
             if (d.dot(d) >= reach * reach) continue;
@@ -125,14 +133,17 @@ fn appendPoint(
     points: *std.ArrayListUnmanaged(Vec3(f32)),
     owner: *std.ArrayListUnmanaged(u32),
     radius: *std.ArrayListUnmanaged(f32),
+    altlocs: *std.ArrayListUnmanaged(u8),
     pos: Vec3(f32),
     mover_idx: u32,
     r: f32,
+    alt: u8,
 ) !void {
     if (mover_mod.isAbsentPos(pos)) return;
     try points.append(allocator, pos);
     try owner.append(allocator, mover_idx);
     try radius.append(allocator, r);
+    try altlocs.append(allocator, alt);
 }
 
 /// Find connected components in the interaction graph.

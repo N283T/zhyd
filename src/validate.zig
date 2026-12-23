@@ -47,8 +47,10 @@ pub fn validateModel(allocator: std.mem.Allocator, mdl: *const Model) !Validatio
     errdefer issues.deinit(allocator);
 
     for (mdl.atoms.items, 0..) |atom, idx| {
-        // Check for sentinel positions (absent H from flipper)
-        if (mover_mod.isAbsentH(atom)) {
+        // Check for sentinel positions on atoms that will be emitted (original atoms
+        // or still-active added H; marked-absent added H have is_added == false).
+        const emitted = idx < mdl.original_atom_count or atom.is_added;
+        if (emitted and mover_mod.isAbsentPos(atom.pos)) {
             var issue = Issue{
                 .kind = .sentinel_position,
                 .atom_idx = @intCast(idx),

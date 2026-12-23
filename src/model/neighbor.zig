@@ -25,6 +25,7 @@ pub const CellList = struct {
             const empty_indices = try allocator.alloc(u32, 0);
             errdefer allocator.free(empty_indices);
             const empty_offsets = try allocator.alloc(u32, 1);
+            empty_offsets[0] = 0;
             return CellList{
                 .atom_indices = empty_indices,
                 .cell_offsets = empty_offsets,
@@ -81,8 +82,12 @@ pub const CellList = struct {
         const ny: u32 = @max(1, @as(u32, @intFromFloat(ny_f)));
         const nz: u32 = @max(1, @as(u32, @intFromFloat(nz_f)));
 
-        const total_cells = std.math.mul(u32, nx, ny) catch return error.GridTooLarge;
-        const total_cells_3d = std.math.mul(u32, total_cells, nz) catch return error.GridTooLarge;
+        const total_cells = std.math.mul(u64, nx, ny) catch return error.GridTooLarge;
+        const total_cells_3d_u64 = std.math.mul(u64, total_cells, nz) catch return error.GridTooLarge;
+        // Cap grid memory (~512 MB max across counts + offsets) so outlier coordinates fall back cleanly.
+        const max_cells: u64 = 64 * 1024 * 1024;
+        if (total_cells_3d_u64 > max_cells) return error.GridTooLarge;
+        const total_cells_3d: usize = @intCast(total_cells_3d_u64);
 
         // Count atoms per cell (counting sort phase 1).
         const counts = try allocator.alloc(u32, total_cells_3d);
@@ -144,37 +149,48 @@ pub const CellList = struct {
     ) !void {
         std.debug.assert(!std.math.isNan(query.x) and !std.math.isNan(query.y) and !std.math.isNan(query.z));
         if (self.nx == 0) return;
+        if (!std.math.isFinite(query.x) or !std.math.isFinite(query.y) or !std.math.isFinite(query.z)) return;
 
         const r2 = radius * radius;
-        const cell_steps: i32 = @intFromFloat(@ceil(radius / self.cell_size));
+        const cell_steps_f = @ceil(radius / self.cell_size);
+        if (!std.math.isFinite(cell_steps_f) or cell_steps_f > 1.0e6) return;
+        const cell_steps: i64 = @intFromFloat(cell_steps_f);
 
-        // Find the cell of the query point.
-        const qcx: i32 = @intFromFloat(@floor((query.x - self.x_min) / self.cell_size));
-        const qcy: i32 = @intFromFloat(@floor((query.y - self.y_min) / self.cell_size));
-        const qcz: i32 = @intFromFloat(@floor((query.z - self.z_min) / self.cell_size));
+        // Find the cell of the query point using f64 to avoid i32 overflow on distant queries.
+        const qx_f = @floor((@as(f64, query.x) - @as(f64, self.x_min)) / @as(f64, self.cell_size));
+        const qy_f = @floor((@as(f64, query.y) - @as(f64, self.y_min)) / @as(f64, self.cell_size));
+        const qz_f = @floor((@as(f64, query.z) - @as(f64, self.z_min)) / @as(f64, self.cell_size));
 
-        const nx: i32 = @intCast(self.nx);
-        const ny: i32 = @intCast(self.ny);
-        const nz: i32 = @intCast(self.nz);
+        const nx: i64 = @intCast(self.nx);
+        const ny: i64 = @intCast(self.ny);
+        const nz: i64 = @intCast(self.nz);
 
-        var dx: i32 = -cell_steps;
-        while (dx <= cell_steps) : (dx += 1) {
-            var dy: i32 = -cell_steps;
-            while (dy <= cell_steps) : (dy += 1) {
-                var dz: i32 = -cell_steps;
-                while (dz <= cell_steps) : (dz += 1) {
-                    const cx = qcx + dx;
-                    const cy = qcy + dy;
-                    const cz = qcz + dz;
+        const max_coord: f64 = 1.0e15;
+        if (@abs(qx_f) > max_coord or @abs(qy_f) > max_coord or @abs(qz_f) > max_coord) return;
+        const qcx: i64 = @intFromFloat(qx_f);
+        const qcy: i64 = @intFromFloat(qy_f);
+        const qcz: i64 = @intFromFloat(qz_f);
 
-                    if (cx < 0 or cy < 0 or cz < 0) continue;
-                    if (cx >= nx or cy >= ny or cz >= nz) continue;
+        const x0: i64 = @max(0, qcx - cell_steps);
+        const x1: i64 = @min(nx - 1, qcx + cell_steps);
+        const y0: i64 = @max(0, qcy - cell_steps);
+        const y1: i64 = @min(ny - 1, qcy + cell_steps);
+        const z0: i64 = @max(0, qcz - cell_steps);
+        const z1: i64 = @min(nz - 1, qcz + cell_steps);
+        if (x0 > x1 or y0 > y1 or z0 > z1) return;
 
-                    const cell: u32 = @intCast(
-                        @as(i32, @intCast(cx)) +
-                            @as(i32, @intCast(cy)) * nx +
-                            @as(i32, @intCast(cz)) * nx * ny,
-                    );
+        const stride_y: usize = @intCast(self.nx);
+        const stride_z: usize = stride_y * @as(usize, self.ny);
+
+        var cz: i64 = z0;
+        while (cz <= z1) : (cz += 1) {
+            const cz_off: usize = @as(usize, @intCast(cz)) * stride_z;
+            var cy: i64 = y0;
+            while (cy <= y1) : (cy += 1) {
+                const cy_off: usize = cz_off + @as(usize, @intCast(cy)) * stride_y;
+                var cx: i64 = x0;
+                while (cx <= x1) : (cx += 1) {
+                    const cell: usize = cy_off + @as(usize, @intCast(cx));
 
                     const start = self.cell_offsets[cell];
                     const end = self.cell_offsets[cell + 1];
@@ -200,20 +216,14 @@ fn cellIndex(
     nx: u32,
     ny: u32,
     nz: u32,
-) u32 {
-    const cx: u32 = @intCast(@min(
-        nx - 1,
-        @as(u32, @intFromFloat(@floor((p.x - x_min) / cell_size))),
-    ));
-    const cy: u32 = @intCast(@min(
-        ny - 1,
-        @as(u32, @intFromFloat(@floor((p.y - y_min) / cell_size))),
-    ));
-    const cz: u32 = @intCast(@min(
-        nz - 1,
-        @as(u32, @intFromFloat(@floor((p.z - z_min) / cell_size))),
-    ));
-    return cx + cy * nx + cz * nx * ny;
+) usize {
+    const fx = @floor((@as(f64, p.x) - @as(f64, x_min)) / @as(f64, cell_size));
+    const fy = @floor((@as(f64, p.y) - @as(f64, y_min)) / @as(f64, cell_size));
+    const fz = @floor((@as(f64, p.z) - @as(f64, z_min)) / @as(f64, cell_size));
+    const cx: usize = if (fx <= 0.0) 0 else @min(@as(usize, nx - 1), @as(usize, @intFromFloat(fx)));
+    const cy: usize = if (fy <= 0.0) 0 else @min(@as(usize, ny - 1), @as(usize, @intFromFloat(fy)));
+    const cz: usize = if (fz <= 0.0) 0 else @min(@as(usize, nz - 1), @as(usize, @intFromFloat(fz)));
+    return cx + cy * @as(usize, nx) + cz * @as(usize, nx) * @as(usize, ny);
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
