@@ -1,13 +1,35 @@
 name: Build & Publish
 
+# Job graph. A tag push runs everything; workflow_dispatch runs the jobs chosen
+# with `jobs` and publishes according to `target` (see the plan step in `prepare`).
+#
+#   prepare               resolve the tag, check it against the sources and main,
+#     |                   decide which jobs run and which commit they build
+#     +- build_wheels     \
+#     +- build_sdist       |
+#     |    +- check_dists  |  build and check; nothing is published here
+#     +- release_notes     |
+#     +- build_cli         |
+#          +- release_assets
+#     |
+#   gate                  fails unless every selected job above succeeded
+#     +- publish          PyPI / TestPyPI
+#     +- github_release   GitHub Release
+#
+# Nothing irreversible runs before `gate` has succeeded.
+
 on:
   push:
     tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: "Release tag to build/publish (must match vX.Y.Z)"
+        required: true
+        type: string
       target:
-        description: "Publish target"
+        description: "Publish target: pypi = production release; testpypi = upload to TestPyPI only; none = rehearsal on this branch (tag need not exist)"
         required: true
         default: "testpypi"
         type: choice
@@ -15,16 +37,181 @@ on:
           - testpypi
           - pypi
           - none
+      jobs:
+        description: "Jobs to run (tag push always runs all; use pypi or github-release for isolated recovery)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - pypi
+          - github-release
 
 permissions:
   contents: read
+
+# One publish run per release tag at a time; never cancel an in-progress publish
+# so a concurrent trigger cannot leave a half-published release.
+concurrency:
+  group: publish-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  prepare:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      ref: ${{ steps.plan.outputs.ref }}
+      python: ${{ steps.plan.outputs.python }}
+      cli: ${{ steps.plan.outputs.cli }}
+      publish_pypi: ${{ steps.plan.outputs.publish_pypi }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
+      pypi_env: ${{ steps.plan.outputs.pypi_env }}
+
+    steps:
+      - name: Resolve and validate release tag
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "release_tag must be exactly vX.Y.Z, got '${TAG}'" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Using release tag ${TAG} (version ${VERSION})"
+
+      - name: Decide what to build and publish
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_JOBS: ${{ inputs.jobs }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            JOBS=all
+            TARGET=pypi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            JOBS="${INPUT_JOBS}"
+            TARGET="${INPUT_TARGET}"
+          else
+            echo "unexpected event '${EVENT_NAME}'" >&2
+            exit 1
+          fi
+
+          case "${JOBS}" in
+            all | pypi | github-release) ;;
+            *) echo "unknown jobs '${JOBS}'" >&2; exit 1 ;;
+          esac
+          case "${TARGET}" in
+            pypi | testpypi | none) ;;
+            *) echo "unknown target '${TARGET}'" >&2; exit 1 ;;
+          esac
+
+          selected() { [ "${JOBS}" = all ] || [ "${JOBS}" = "$1" ]; }
+
+          PYTHON=false
+          CLI=false
+          PUBLISH_PYPI=false
+          PUBLISH_RELEASE=false
+
+          if selected pypi; then
+            PYTHON=true
+            if [ "${TARGET}" != none ]; then PUBLISH_PYPI=true; fi
+          fi
+          if selected github-release; then
+            CLI=true
+            if [ "${TARGET}" = pypi ]; then PUBLISH_RELEASE=true; fi
+          fi
+
+          REHEARSAL=false
+          REF="refs/tags/${TAG}"
+          if [ "${TARGET}" = none ]; then
+            REHEARSAL=true
+            REF="${GITHUB_SHA}"
+          fi
+
+          PYPI_ENV="pypi"
+          if [ "${TARGET}" = testpypi ]; then
+            PYPI_ENV="testpypi"
+          fi
+
+          {
+            echo "rehearsal=${REHEARSAL}"
+            echo "ref=${REF}"
+            echo "python=${PYTHON}"
+            echo "cli=${CLI}"
+            echo "publish_pypi=${PUBLISH_PYPI}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "pypi_env=${PYPI_ENV}"
+          } | tee -a "$GITHUB_OUTPUT"
+          echo "event=${EVENT_NAME} jobs=${JOBS} target=${TARGET}"
+
+      - name: Checkout the commit to build
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ steps.plan.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Check the tag matches the versions in the sources
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          check() {
+            local file="$1" got="$2"
+            if [ "${got}" != "${VERSION}" ]; then
+              echo "::error::${file} says '${got}', expected '${VERSION}'"
+              exit 1
+            fi
+            echo "ok: ${file} == ${VERSION}"
+          }
+          check "build.zig" "$(sed -n 's/^const version = "\([^"]*\)";$/\1/p' build.zig)"
+          check "build.zig.zon" "$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon)"
+          check "python/pyproject.toml" "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' python/pyproject.toml | head -n 1)"
+          check "python/zhyd/__init__.py" "$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' python/zhyd/__init__.py)"
+
+      - name: Check the tagged commit is on main
+        if: steps.plan.outputs.rehearsal != 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          SHA=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "${SHA}" origin/main; then
+            echo "::error::${TAG} (${SHA}) is not on main; refusing to publish an unmerged commit"
+            exit 1
+          fi
+          echo "ok: ${TAG} (${SHA}) is on main"
+
+  # ---------- Phase 1: Build and check everything (no publishing) ----------
+
   build_wheels:
     name: Wheels (${{ matrix.os }})
+    needs: [prepare]
+    if: needs.prepare.outputs.python == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -34,6 +221,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
@@ -67,14 +256,19 @@ jobs:
         with:
           name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
   build_sdist:
     name: Source dist
+    needs: [prepare]
+    if: needs.prepare.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
@@ -93,9 +287,79 @@ jobs:
         with:
           name: sdist
           path: python/dist/*.tar.gz
+          if-no-files-found: error
+
+  check_dists:
+    name: Check distribution metadata
+    needs: [prepare, build_wheels, build_sdist]
+    if: needs.prepare.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download sdist artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: sdist
+          path: dist
+          merge-multiple: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Check distributions with twine
+        run: |
+          set -euo pipefail
+          python -m pip install "twine>=6.1"
+          ls -la dist/
+          ls dist/*.whl > /dev/null
+          ls dist/*.tar.gz > /dev/null
+          twine check dist/*
+
+  release_notes:
+    name: Check changelog section
+    needs: [prepare]
+    if: needs.prepare.outputs.cli == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Extract release notes from CHANGELOG
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v v="${VERSION}" 'index($0, "## [" v "]") == 1 {found=1; next} /^## \[/ {if (found) exit} found {print}' CHANGELOG.md > release_notes.md
+          if ! grep -q '[^[:space:]]' release_notes.md; then
+            echo "::error::No CHANGELOG.md section (or an empty one) found for ${VERSION}"
+            exit 1
+          fi
+          cat release_notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: release-notes
+          path: release_notes.md
+          if-no-files-found: error
 
   build_cli:
     name: CLI (${{ matrix.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.cli == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -125,6 +389,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -137,19 +403,30 @@ jobs:
 
       - name: Smoke test
         shell: bash
-        run: ./zig-out/bin/${{ matrix.binary }} --version
+        env:
+          BINARY: ${{ matrix.binary }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          got="$("./zig-out/bin/${BINARY}" --version 2>&1 | tr -d '\r')"
+          if [ "${got}" != "zhyd ${VERSION}" ]; then
+            echo "binary reports '${got}', expected 'zhyd ${VERSION}'" >&2
+            exit 1
+          fi
 
       - name: Package binary
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION//\//-}"
-          ASSET_NAME="zhyd-${VERSION}-${{ matrix.target }}"
+          ASSET_NAME="zhyd-${VERSION}-${TARGET}"
           mkdir -p dist
-          if [ "${{ matrix.target }}" = "windows-x86_64" ]; then
-            cp "zig-out/bin/${{ matrix.binary }}" "dist/${ASSET_NAME}.exe"
+          if [ "${TARGET}" = "windows-x86_64" ]; then
+            cp "zig-out/bin/${BINARY}" "dist/${ASSET_NAME}.exe"
           else
-            cp "zig-out/bin/${{ matrix.binary }}" "dist/${ASSET_NAME}"
+            cp "zig-out/bin/${BINARY}" "dist/${ASSET_NAME}"
             chmod +x "dist/${ASSET_NAME}"
           fi
 
@@ -158,19 +435,125 @@ jobs:
         with:
           name: cli-${{ matrix.target }}
           path: dist/zhyd-*
+          if-no-files-found: error
+
+  release_assets:
+    name: Check CLI assets and checksums
+    needs: [prepare, build_cli]
+    if: needs.prepare.outputs.cli == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download CLI artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify exact CLI assets and generate checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+
+          ASSETS=(
+            "zhyd-${VERSION}-linux-aarch64"
+            "zhyd-${VERSION}-linux-x86_64"
+            "zhyd-${VERSION}-macos-aarch64"
+            "zhyd-${VERSION}-macos-x86_64"
+            "zhyd-${VERSION}-windows-x86_64.exe"
+          )
+          for asset in "${ASSETS[@]}"; do
+            if [ ! -s "${asset}" ]; then
+              echo "::error::missing or empty release asset: ${asset}"
+              exit 1
+            fi
+          done
+          FILES=(*)
+          if [ "${#FILES[@]}" -ne "${#ASSETS[@]}" ]; then
+            echo "::error::unexpected files next to the release assets:"
+            printf '%s\n' "${FILES[@]}" >&2
+            exit 1
+          fi
+
+          sha256sum "${ASSETS[@]}" > SHA256SUMS
+          if [ "$(wc -l < SHA256SUMS)" -ne "${#ASSETS[@]}" ]; then
+            echo "::error::SHA256SUMS does not have one line per asset"
+            exit 1
+          fi
+          cat SHA256SUMS
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  # ---------- Gate: nothing irreversible runs unless everything above succeeded ----------
+
+  gate:
+    name: Release gate
+    needs: [prepare, build_wheels, build_sdist, check_dists, build_cli, release_notes, release_assets]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Require every selected build and check to have succeeded
+        shell: bash
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          PYTHON: ${{ needs.prepare.outputs.python }}
+          CLI: ${{ needs.prepare.outputs.cli }}
+          WHEELS_RESULT: ${{ needs.build_wheels.result }}
+          SDIST_RESULT: ${{ needs.build_sdist.result }}
+          DISTS_RESULT: ${{ needs.check_dists.result }}
+          CLI_RESULT: ${{ needs.build_cli.result }}
+          NOTES_RESULT: ${{ needs.release_notes.result }}
+          ASSETS_RESULT: ${{ needs.release_assets.result }}
+        run: |
+          if [ "${PREPARE}" != success ]; then
+            echo "::error::prepare is '${PREPARE}', expected 'success'"
+            exit 1
+          fi
+
+          status=0
+          expect() {
+            local want=skipped
+            if [ "$3" = true ]; then want=success; fi
+            if [ "$2" = "${want}" ]; then
+              echo "ok: $1 is ${want}"
+            else
+              echo "::error::$1 is '$2', expected '${want}'"
+              status=1
+            fi
+          }
+
+          expect "wheels" "${WHEELS_RESULT}" "${PYTHON}"
+          expect "sdist" "${SDIST_RESULT}" "${PYTHON}"
+          expect "distribution metadata" "${DISTS_RESULT}" "${PYTHON}"
+          expect "CLI builds" "${CLI_RESULT}" "${CLI}"
+          expect "changelog section" "${NOTES_RESULT}" "${CLI}"
+          expect "CLI assets and checksums" "${ASSETS_RESULT}" "${CLI}"
+          exit "${status}"
+
+  # ---------- Phase 2: Publish (only after the gate) ----------
 
   publish:
-    name: Publish
-    needs: [build_wheels, build_sdist]
+    name: Publish to PyPI
+    needs: [prepare, gate]
     runs-on: ubuntu-latest
-    if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-      || (github.event_name == 'workflow_dispatch' && inputs.target != 'none')
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.prepare.outputs.publish_pypi == 'true' }}
     permissions:
       id-token: write
     environment:
-      name: ${{ github.event_name == 'push' && 'pypi' || inputs.target }}
-      url: ${{ (github.event_name == 'push' || inputs.target == 'pypi') && 'https://pypi.org/p/zhyd' || 'https://test.pypi.org/p/zhyd' }}
+      name: ${{ needs.prepare.outputs.pypi_env }}
+      url: ${{ needs.prepare.outputs.pypi_env == 'pypi' && 'https://pypi.org/p/zhyd' || 'https://test.pypi.org/p/zhyd' }}
 
     steps:
       - name: Download wheel artifacts
@@ -188,16 +571,20 @@ jobs:
           merge-multiple: true
 
       - name: List distributions
-        run: ls -la dist/
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          ls dist/*.whl > /dev/null
+          ls dist/*.tar.gz > /dev/null
 
       - name: Publish to PyPI
-        if: github.event_name == 'push' || inputs.target == 'pypi'
+        if: needs.prepare.outputs.pypi_env == 'pypi'
         uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist/
 
       - name: Publish to TestPyPI
-        if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+        if: needs.prepare.outputs.pypi_env == 'testpypi'
         uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist/
@@ -205,21 +592,18 @@ jobs:
 
   github_release:
     name: GitHub Release
-    needs: [publish, build_cli]
+    needs: [prepare, gate]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.prepare.outputs.publish_release == 'true' }}
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-
-      - name: Extract release notes from CHANGELOG
-        id: notes
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          NOTES=$(awk "/^## \\[${VERSION}\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
-          echo "$NOTES" > /tmp/release_notes.md
+      - name: Download release notes
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-notes
+          path: release-notes
 
       - name: Download CLI artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -228,16 +612,24 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate CLI checksums
-        run: |
-          cd dist
-          sha256sum zhyd-* > SHA256SUMS
+      - name: Download checksums
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-checksums
+          path: dist
+
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "zhyd ${GITHUB_REF_NAME#v}" \
-            --notes-file /tmp/release_notes.md \
+          gh release create "${TAG}" \
+            --verify-tag \
+            --title "zhyd ${VERSION}" \
+            --notes-file release-notes/release_notes.md \
             dist/*
