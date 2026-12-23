@@ -3,8 +3,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+threadlocal var tls_threaded: std.Io.Threaded = .init_single_threaded;
+
 fn defaultIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+    return tls_threaded.io();
 }
 const zhyd = @import("root.zig");
 const StageTimes = zhyd.timing.StageTimes;
@@ -452,11 +454,11 @@ fn processFileMmcif(allocator: Allocator, config: ProcessConfig, source: []const
 
     // 9. Write output (all models into one file)
     const io = defaultIo();
-    var out_buf: [4096]u8 = undefined;
+    var out_buf: [64 * 1024]u8 = undefined;
     if (config.output_path) |out_path| {
-        if (std.mem.endsWith(u8, out_path, ".gz")) {
+        if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
             var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
-            errdefer gw.close() catch {};
+            errdefer gw.deinit();
             try zhyd.writer.mmcif_writer.writeMultiModelWithDocumentWithPolicy(gw.writer(), entries.items, &doc, config.bond_policy);
             try gw.close();
         } else {
@@ -578,6 +580,10 @@ fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u
         // PDB-specific: strip existing H per model (mmCIF strips at document level)
         if (config.strip_h) {
             const n_stripped = mdl.stripHydrogens();
+            // Re-apply SSBOND/LINK bonds cleared by stripHydrogens().
+            if (pdb_result.header_links.items.len > 0) {
+                try zhyd.pdb.applyPendingLinks(mdl, pdb_result.header_links.items);
+            }
             if (!config.quiet and n_stripped > 0) {
                 std.debug.print("  Model {d}: stripped {d} existing H atoms\n", .{ entry.model_num, n_stripped });
             }
@@ -607,11 +613,11 @@ fn processFilePdb(allocator: Allocator, config: ProcessConfig, source: []const u
 
     // Write output
     const io = defaultIo();
-    var out_buf: [4096]u8 = undefined;
+    var out_buf: [64 * 1024]u8 = undefined;
     if (config.output_path) |out_path| {
-        if (std.mem.endsWith(u8, out_path, ".gz")) {
+        if (std.ascii.endsWithIgnoreCase(out_path, ".gz")) {
             var gw = try zhyd.gzip.GzipWriter.init(allocator, out_path);
-            errdefer gw.close() catch {};
+            errdefer gw.deinit();
             try zhyd.writer.pdb_writer.writeMultiModel(gw.writer(), pdb_result.entries.items, pdb_result.header_records.items, config.bond_policy.output_isotope);
             try gw.close();
         } else {

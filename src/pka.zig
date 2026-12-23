@@ -274,7 +274,7 @@ pub fn predict(allocator: std.mem.Allocator, mdl: *const Model, config: Config) 
     return .{ .allocator = allocator, .sites = sites, .excluded = excluded_slice, .omitted_sites = omitted, .parameter_version = config.parameters.version };
 }
 
-fn isStandardAminoAcid(comp_id: []const u8) bool {
+pub fn isStandardAminoAcid(comp_id: []const u8) bool {
     const ids = std.StaticStringMap(void).initComptime(.{
         .{ "ALA", {} }, .{ "ARG", {} }, .{ "ASN", {} }, .{ "ASP", {} },
         .{ "CYS", {} }, .{ "GLN", {} }, .{ "GLU", {} }, .{ "GLY", {} },

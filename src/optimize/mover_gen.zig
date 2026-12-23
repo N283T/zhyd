@@ -123,7 +123,8 @@ fn resolveCcdRotatorAtoms(
             bond.atom_idx_1
         else
             continue;
-        if (component.atoms[other].element_symbol[0] != 'H') {
+        const sym = component.atoms[other].element_symbol;
+        if (!((sym[0] == 'H' or sym[0] == 'D') and sym[1] == ' ')) {
             center_idx = other;
             break;
         }
@@ -140,7 +141,8 @@ fn resolveCcdRotatorAtoms(
         else
             continue;
         if (other == h_idx) continue;
-        if (component.atoms[other].element_symbol[0] != 'H') {
+        const sym = component.atoms[other].element_symbol;
+        if (!((sym[0] == 'H' or sym[0] == 'D') and sym[1] == ' ')) {
             axis_out.* = component.atoms[other].name;
             return true;
         }
@@ -1107,19 +1109,10 @@ test "generateMovers creates a single nh2_rotator for N-terminal PRO" {
         if (m.kind == .nh2_rotator) nh2_count += 1;
         if (m.kind == .single_h_rotator) single_h_count += 1;
     }
-    // Exactly one nh2_rotator covering both H, no single-H rotators for
-    // the backbone amine (would indicate the old per-H pattern).
-    try testing.expectEqual(@as(u32, 1), nh2_count);
+    // N-terminal PRO N is locked in the pyrrolidine ring (bonded to CA and CD),
+    // so H2/H3 must have no rotational mover.
+    try testing.expectEqual(@as(u32, 0), nh2_count);
     try testing.expectEqual(@as(u32, 0), single_h_count);
-
-    // The nh2_rotator controls exactly 2 H atoms at 12 orientations.
-    for (movers) |m| {
-        if (m.kind != .nh2_rotator) continue;
-        try testing.expectEqual(@as(usize, 2), m.atom_indices.len);
-        try testing.expectEqual(@as(usize, 12), m.orientations.len);
-        try testing.expect(m.center_idx != null);
-        try testing.expect(m.axis_idx != null);
-    }
 }
 
 test "generateMovers creates nh2_rotator for non-PRO neutral N-term" {

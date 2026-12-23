@@ -128,12 +128,12 @@ fn thymine_methyl(comptime h: []const u8, dihedral: f32) PlacementPlan {
 const da_plans = [_]PlacementPlan{
     // Sugar (deoxyribose)
     sugar_hxr3(" H1'", " C1'", " O4'", " C2'", " N9 "),
-    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -126.5),
-    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 126.5),
+    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -120.0),
+    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 120.0),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (adenine)
     aromatic_ch(" H2 ", " N1 ", " N3 "),
     aromatic_ch(" H8 ", " N7 ", " N9 "),
@@ -145,12 +145,12 @@ const da_plans = [_]PlacementPlan{
 const dc_plans = [_]PlacementPlan{
     // Sugar (deoxyribose)
     sugar_hxr3(" H1'", " C1'", " O4'", " C2'", " N1 "),
-    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -126.5),
-    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 126.5),
+    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -120.0),
+    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 120.0),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (cytosine)
     aromatic_ch(" H5 ", " C4 ", " C6 "),
     aromatic_ch(" H6 ", " C5 ", " N1 "),
@@ -162,12 +162,12 @@ const dc_plans = [_]PlacementPlan{
 const dg_plans = [_]PlacementPlan{
     // Sugar (deoxyribose)
     sugar_hxr3(" H1'", " C1'", " O4'", " C2'", " N9 "),
-    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -126.5),
-    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 126.5),
+    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -120.0),
+    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 120.0),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (guanine)
     aromatic_ch(" H8 ", " N7 ", " N9 "),
     ring_nh(" H1 ", " C6 ", " C2 "),
@@ -179,12 +179,12 @@ const dg_plans = [_]PlacementPlan{
 const dt_plans = [_]PlacementPlan{
     // Sugar (deoxyribose)
     sugar_hxr3(" H1'", " C1'", " O4'", " C2'", " N1 "),
-    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -126.5),
-    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 126.5),
+    sugar_h2xr2(" H2'", " C2'", " C3'", " C1'", -120.0),
+    sugar_h2xr2("H2''", " C2'", " C3'", " C1'", 120.0),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (thymine)
     aromatic_ch(" H6 ", " C5 ", " N1 "),
     ring_nh(" H3 ", " C4 ", " C2 "),
@@ -205,8 +205,8 @@ const a_plans = [_]PlacementPlan{
     oh_rotator("HO2'", " O2'", " C2'", " C3'"),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (adenine)
     aromatic_ch(" H2 ", " N1 ", " N3 "),
     aromatic_ch(" H8 ", " N7 ", " N9 "),
@@ -221,8 +221,8 @@ const c_plans = [_]PlacementPlan{
     oh_rotator("HO2'", " O2'", " C2'", " C3'"),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (cytosine)
     aromatic_ch(" H5 ", " C4 ", " C6 "),
     aromatic_ch(" H6 ", " C5 ", " N1 "),
@@ -237,8 +237,8 @@ const g_plans = [_]PlacementPlan{
     oh_rotator("HO2'", " O2'", " C2'", " C3'"),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (guanine)
     aromatic_ch(" H8 ", " N7 ", " N9 "),
     ring_nh(" H1 ", " C6 ", " C2 "),
@@ -253,8 +253,8 @@ const u_plans = [_]PlacementPlan{
     oh_rotator("HO2'", " O2'", " C2'", " C3'"),
     sugar_hxr3(" H3'", " C3'", " C4'", " C2'", " O3'"),
     sugar_hxr3(" H4'", " C4'", " C5'", " C3'", " O4'"),
-    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", -126.5),
-    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", 126.5),
+    sugar_h2xr2(" H5'", " C5'", " C4'", " O5'", 120.0),
+    sugar_h2xr2("H5''", " C5'", " C4'", " O5'", -120.0),
     // Base (uracil)
     aromatic_ch(" H5 ", " C4 ", " C6 "),
     aromatic_ch(" H6 ", " C5 ", " N1 "),

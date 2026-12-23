@@ -54,6 +54,7 @@ const ColMap = struct {
     auth_asym_id: ?usize = null,
     auth_atom_id: ?usize = null,
     pdb_model_num: ?usize = null,
+    formal_charge: ?usize = null,
 };
 
 /// Build a ColMap from the tags of an _atom_site loop.
@@ -78,6 +79,7 @@ fn buildColMap(orig_loop: *const Loop) ColMap {
         if (std.ascii.eqlIgnoreCase(tag, "_atom_site.auth_comp_id")) cm.auth_comp_id = i;
         if (std.ascii.eqlIgnoreCase(tag, "_atom_site.auth_asym_id")) cm.auth_asym_id = i;
         if (std.ascii.eqlIgnoreCase(tag, "_atom_site.auth_atom_id")) cm.auth_atom_id = i;
+        if (std.ascii.eqlIgnoreCase(tag, "_atom_site.pdbx_formal_charge")) cm.formal_charge = i;
         if (std.ascii.eqlIgnoreCase(tag, "_atom_site.pdbx_PDB_model_num")) cm.pdb_model_num = i;
     }
     return cm;
@@ -171,9 +173,9 @@ fn writeAddedHRow(
                 try writePaddedCell(writer, &[_]u8{atom.altloc}, cw);
             }
         } else if (cm.label_comp_id != null and col == cm.label_comp_id.?) {
-            try writePaddedCell(writer, res.compIdSlice(), cw);
+            try writePaddedCifValue(writer, res.compIdSlice(), cw);
         } else if (cm.label_asym_id != null and col == cm.label_asym_id.?) {
-            try writePaddedCell(writer, chain.labelSlice(), cw);
+            try writePaddedCifValue(writer, chain.labelSlice(), cw);
         } else if (cm.label_entity_id != null and col == cm.label_entity_id.?) {
             if (first_orig_row < orig_loop.length()) {
                 try writePaddedCifValue(writer, orig_loop.val(first_orig_row, col) orelse ".", cw);
@@ -204,13 +206,16 @@ fn writeAddedHRow(
                 try writePaddedInt(writer, res.seq_id, cw);
             }
         } else if (cm.auth_comp_id != null and col == cm.auth_comp_id.?) {
-            try writePaddedCell(writer, res.compIdSlice(), cw);
+            try writePaddedCifValue(writer, res.compIdSlice(), cw);
         } else if (cm.auth_asym_id != null and col == cm.auth_asym_id.?) {
-            try writePaddedCell(writer, chain.authSlice(), cw);
+            try writePaddedCifValue(writer, chain.authSlice(), cw);
         } else if (cm.auth_atom_id != null and col == cm.auth_atom_id.?) {
-            try writePaddedCell(writer, atom.nameSlice(), cw);
+            try writePaddedCifValue(writer, atom.nameSlice(), cw);
         } else if (cm.pdb_model_num != null and col == cm.pdb_model_num.?) {
             try writePaddedInt(writer, model.model_num, cw);
+        } else if (cm.formal_charge != null and col == cm.formal_charge.?) {
+            // Added hydrogens do not inherit the residue's first heavy atom formal charge.
+            try writePaddedCell(writer, "?", cw);
         } else {
             if (first_orig_row < orig_loop.length()) {
                 try writePaddedCifValue(writer, orig_loop.val(first_orig_row, col) orelse ".", cw);

@@ -62,12 +62,15 @@ pub const PdbMultiModelResult = struct {
     /// Records that appear before the first MODEL (HEADER, CRYST1, etc.)
     /// and after the last ENDMDL (END, etc.) — shared across models.
     header_records: std.ArrayListUnmanaged(PdbRecord),
+    /// SSBOND/LINK records retained so callers can re-apply them after stripHydrogens.
+    header_links: std.ArrayListUnmanaged(PendingLink) = .empty,
     source: []const u8,
 
     pub fn deinit(self: *PdbMultiModelResult, allocator: Allocator) void {
         for (self.entries.items) |*e| e.deinit(allocator);
         self.entries.deinit(allocator);
         self.header_records.deinit(allocator);
+        self.header_links.deinit(allocator);
     }
 };
 
@@ -172,6 +175,15 @@ fn inferElementFromName(raw_name: []const u8) element.AtomType {
         return element.elementFromSymbol(raw_name[1..2]);
     }
 
+    // PDB v3 4-character hydrogen names start with 'H' in col 13 and have a digit
+    // or prime in cols 14-16 (e.g. "HG11", "HE21", "HD21", "HB11", "HO2'").
+    // Distinguish them from 2-letter elements like Mercury ("HG  ", "HE  ", "HF  ", "HO  ").
+    if ((first == 'H' or first == 'D') and raw_name.len >= 3) {
+        if (std.ascii.isDigit(raw_name[1]) or raw_name[2] != ' ') {
+            return .H;
+        }
+    }
+
     // Non-space, non-digit first char: 2-char element starting at col 13
     // (e.g. "FE  " -> Fe, "CL  " -> Cl)
     const end = if (raw_name.len >= 2 and raw_name[1] != ' ') @as(usize, 2) else @as(usize, 1);
@@ -182,7 +194,7 @@ fn inferElementFromName(raw_name: []const u8) element.AtomType {
 // Core parser state
 // ---------------------------------------------------------------------------
 
-const PendingLink = struct {
+pub const PendingLink = struct {
     chain1: u8,
     seq1: i32,
     icode1: u8,
@@ -200,6 +212,7 @@ const PendingLink = struct {
     name2: [4]u8 = .{ ' ', ' ', ' ', ' ' },
     name2_len: usize = 0,
     alt2: u8 = ' ',
+    inter_symmetry: bool = false,
 };
 
 fn parseSsbondLine(line: []const u8) ?PendingLink {
@@ -211,6 +224,10 @@ fn parseSsbondLine(line: []const u8) ?PendingLink {
     const seq2 = parseInt(i32, safeSlice(line, 31, 35));
     const icode2: u8 = if (line.len > 35 and line[35] != ' ') line[35] else ' ';
 
+    const sym1 = std.mem.trim(u8, safeSlice(line, 59, 65), " ");
+    const sym2 = std.mem.trim(u8, safeSlice(line, 66, 72), " ");
+    const inter_sym = sym1.len > 0 and sym2.len > 0 and !std.mem.eql(u8, sym1, sym2);
+
     var link = PendingLink{
         .chain1 = chain1,
         .seq1 = seq1,
@@ -218,6 +235,7 @@ fn parseSsbondLine(line: []const u8) ?PendingLink {
         .chain2 = chain2,
         .seq2 = seq2,
         .icode2 = icode2,
+        .inter_symmetry = inter_sym,
     };
     const sg = "SG";
     @memcpy(link.name1[0..2], sg);
@@ -243,6 +261,10 @@ fn parseLinkLine(line: []const u8) ?PendingLink {
     const icode1: u8 = if (line.len > 26 and line[26] != ' ') line[26] else ' ';
     const icode2: u8 = if (line.len > 56 and line[56] != ' ') line[56] else ' ';
 
+    const sym1 = std.mem.trim(u8, safeSlice(line, 59, 65), " ");
+    const sym2 = std.mem.trim(u8, safeSlice(line, 66, 72), " ");
+    const inter_sym = sym1.len > 0 and sym2.len > 0 and !std.mem.eql(u8, sym1, sym2);
+
     var link = PendingLink{
         .chain1 = chain1,
         .seq1 = seq1,
@@ -252,6 +274,7 @@ fn parseLinkLine(line: []const u8) ?PendingLink {
         .icode2 = icode2,
         .alt1 = alt1,
         .alt2 = alt2,
+        .inter_symmetry = inter_sym,
     };
     const n1 = @min(name1.len, 4);
     @memcpy(link.name1[0..n1], name1[0..n1]);
@@ -297,9 +320,9 @@ fn findAtomForLink(
     return fallback;
 }
 
-fn applyPendingLinks(mdl: *Model, links: []const PendingLink) !void {
+pub fn applyPendingLinks(mdl: *Model, links: []const PendingLink) !void {
     for (links) |link| {
-        const a1 = findAtomForLink(
+        const a1_opt = findAtomForLink(
             mdl,
             link.chain1,
             link.seq1,
@@ -307,8 +330,8 @@ fn applyPendingLinks(mdl: *Model, links: []const PendingLink) !void {
             link.comp1[0..link.comp1_len],
             link.name1[0..link.name1_len],
             link.alt1,
-        ) orelse continue;
-        const a2 = findAtomForLink(
+        );
+        const a2_opt = findAtomForLink(
             mdl,
             link.chain2,
             link.seq2,
@@ -316,8 +339,17 @@ fn applyPendingLinks(mdl: *Model, links: []const PendingLink) !void {
             link.comp2[0..link.comp2_len],
             link.name2[0..link.name2_len],
             link.alt2,
-        ) orelse continue;
+        );
+        if (link.inter_symmetry) {
+            if (a1_opt) |a1| mdl.atoms.items[a1].flags.bonded_inter_residue = true;
+            if (a2_opt) |a2| mdl.atoms.items[a2].flags.bonded_inter_residue = true;
+            continue;
+        }
+        const a1 = a1_opt orelse continue;
+        const a2 = a2_opt orelse continue;
         if (a1 == a2) continue;
+        mdl.atoms.items[a1].flags.bonded_inter_residue = true;
+        mdl.atoms.items[a2].flags.bonded_inter_residue = true;
         const exists = for (mdl.bonds.items) |b| {
             if ((b.atom_1 == a1 and b.atom_2 == a2) or (b.atom_1 == a2 and b.atom_2 == a1)) break true;
         } else false;
@@ -662,7 +694,7 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
     errdefer header_records.deinit(allocator);
 
     var header_links = std.ArrayListUnmanaged(PendingLink).empty;
-    defer header_links.deinit(allocator);
+    errdefer header_links.deinit(allocator);
 
     var state = ParseState.init(allocator);
     errdefer state.deinit();
@@ -772,14 +804,23 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
             continue;
         }
 
-        // Non-coordinate records before first MODEL → header
+        // Non-coordinate records: keep ANISOU/SIGATM/SIGUIJ in place inside coordinates
+        // (after first ATOM/HETATM) rather than hoisting them into header_records.
         if (!has_model_records and !in_model_block) {
-            if (std.mem.startsWith(u8, rec_type, "SSBOND")) {
-                if (parseSsbondLine(line)) |link| try header_links.append(allocator, link);
-            } else if (std.mem.startsWith(u8, rec_type, "LINK  ")) {
-                if (parseLinkLine(line)) |link| try header_links.append(allocator, link);
+            if (state.mdl.atoms.items.len > 0 and
+                (std.mem.startsWith(u8, rec_type, "ANISOU") or
+                    std.mem.startsWith(u8, rec_type, "SIGATM") or
+                    std.mem.startsWith(u8, rec_type, "SIGUIJ")))
+            {
+                try cur_records.append(allocator, .{ .raw_line = line });
+            } else {
+                if (std.mem.startsWith(u8, rec_type, "SSBOND")) {
+                    if (parseSsbondLine(line)) |link| try header_links.append(allocator, link);
+                } else if (std.mem.startsWith(u8, rec_type, "LINK  ")) {
+                    if (parseLinkLine(line)) |link| try header_links.append(allocator, link);
+                }
+                try header_records.append(allocator, .{ .raw_line = line });
             }
-            try header_records.append(allocator, .{ .raw_line = line });
         }
     }
 
@@ -805,6 +846,7 @@ pub fn parseAll(allocator: Allocator, source: []const u8, filter: ModelFilter) P
     return PdbMultiModelResult{
         .entries = entries,
         .header_records = header_records,
+        .header_links = header_links,
         .source = source,
     };
 }
@@ -875,6 +917,14 @@ test "parse MODEL 1 only from multi-model PDB" {
     try testing.expectEqual(@as(usize, 2), mdl.atoms.items.len);
     // Coordinates should be from MODEL 1, not MODEL 2
     try testing.expectApproxEqAbs(mdl.atoms.items[0].pos.x, 1.0, 1e-3);
+}
+
+test "inferElementFromName distinguishes PDB v3 4-char H from Mercury" {
+    try testing.expectEqual(element.AtomType.H, inferElementFromName("HG11"));
+    try testing.expectEqual(element.AtomType.H, inferElementFromName("HE21"));
+    try testing.expectEqual(element.AtomType.H, inferElementFromName("HO2'"));
+    try testing.expectEqual(element.AtomType.Hg, inferElementFromName("HG  "));
+    try testing.expectEqual(element.AtomType.Fe, inferElementFromName("FE  "));
 }
 
 test "parseAll returns all models" {

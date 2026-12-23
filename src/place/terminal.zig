@@ -92,11 +92,11 @@ pub fn isBackboneH(plan: *const standard.PlacementPlan) bool {
     return false;
 }
 
-/// Check if a plan is specifically the single backbone amide H (" H  ").
+/// Check if a plan is specifically the single backbone amide H (" H  " or "H   ").
 /// Used by peptide-plane placement — must NOT match N-terminal H1/H2/H3.
 pub fn isBackboneAmideH(plan: *const standard.PlacementPlan) bool {
-    const h = plan.h_name;
-    return h[0] == ' ' and h[1] == 'H' and h[2] == ' ' and h[3] == ' ';
+    const trimmed = std.mem.trim(u8, &plan.h_name, " ");
+    return std.mem.eql(u8, trimmed, "H");
 }
 
 /// Append an N-terminal H atom to the model.
@@ -138,6 +138,7 @@ pub const NtermResult = struct {
 /// Uses h3xr (dihedral-controlled) placement around the N-CA bond.
 pub fn placeNtermNH3(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8, mode: bond_policy.BondLengthMode) !NtermResult {
     const n_atom = findAtom(mdl, res, .{ ' ', 'N', ' ', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+    if (n_atom.flags.bonded_inter_residue) return .{ .placed = 0, .skipped = 0 };
     const ca_pos = findAtomPos(mdl, res, .{ ' ', 'C', 'A', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
     const c_pos = findAtomPos(mdl, res, .{ ' ', 'C', ' ', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
 
@@ -173,6 +174,7 @@ pub fn placeNtermNH3(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8,
 /// PRO has CD bonded to N (secondary amine), so only 2 H positions.
 pub fn placeNtermNH2Pro(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8, mode: bond_policy.BondLengthMode) !NtermResult {
     const n_atom = findAtom(mdl, res, .{ ' ', 'N', ' ', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+    if (n_atom.flags.bonded_inter_residue) return .{ .placed = 0, .skipped = 0 };
     const ca_pos = findAtomPos(mdl, res, .{ ' ', 'C', 'A', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
     const cd_pos = findAtomPos(mdl, res, .{ ' ', 'C', 'D', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
 
@@ -200,10 +202,9 @@ pub fn placeNtermNH2Pro(mdl: *Model, res: Residue, res_idx: u32, target_altloc: 
 
         const h64 = geometry.placeH2XR2(n64, ca64, cd64, bond_len, angle_deg, dihedral);
         const h_pos = Vec3f32{ .x = @floatCast(h64.x), .y = @floatCast(h64.y), .z = @floatCast(h64.z) };
-        // Use .rotate_nh2 so the two H rotate together as a rigid group
-        // around the N-CA axis; otherwise mover_gen would emit two
-        // independent single-H rotators and the HNH angle would drift.
-        try appendNtermH(mdl, h_pos, name, res_idx, meta, .rotate_nh2);
+        // N is locked inside the pyrrolidine ring (bonded to both CA and CD),
+        // so H2/H3 have no rotational degree of freedom.
+        try appendNtermH(mdl, h_pos, name, res_idx, meta, .none);
         placed += 1;
     }
     return .{ .placed = placed, .skipped = skipped };
@@ -218,6 +219,7 @@ pub fn placeNtermNH2Pro(mdl: *Model, res: Residue, res_idx: u32, target_altloc: 
 /// primary amine with one heavy neighbor, two H, and one lone pair.
 pub fn placeNtermNH2Neutral(mdl: *Model, res: Residue, res_idx: u32, target_altloc: u8, mode: bond_policy.BondLengthMode) !NtermResult {
     const n_atom = findAtom(mdl, res, .{ ' ', 'N', ' ', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
+    if (n_atom.flags.bonded_inter_residue) return .{ .placed = 0, .skipped = 0 };
     const ca_pos = findAtomPos(mdl, res, .{ ' ', 'C', 'A', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
     const c_pos = findAtomPos(mdl, res, .{ ' ', 'C', ' ', ' ' }, target_altloc) orelse return .{ .placed = 0, .skipped = 0, .missing_ref = 1 };
 
@@ -506,7 +508,7 @@ test "placeNtermNH2Pro sets rotate_nh2 mover_hint on both H atoms" {
         const name = atom.nameSlice();
         const is_pro_nterm = std.mem.eql(u8, name, "H2") or std.mem.eql(u8, name, "H3");
         if (!is_pro_nterm) continue;
-        try testing.expectEqual(standard.MoverHint.rotate_nh2, atom.mover_hint);
+        try testing.expectEqual(standard.MoverHint.none, atom.mover_hint);
         h_count += 1;
     }
     try testing.expectEqual(@as(u32, 2), h_count);

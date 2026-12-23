@@ -130,9 +130,9 @@ pub const GzipWriter = struct {
 
     pub fn close(self: *GzipWriter) !void {
         if (self.closed) return;
-        self.closed = true;
 
         const data = try self.buffer.toOwnedSlice();
+        self.closed = true;
         defer self.allocator.free(data);
 
         var threaded: std.Io.Threaded = .init_single_threaded;

@@ -340,26 +340,34 @@ pub fn addHydrogensWithConfig(
                 // so phosphate H should only be placed at the 5' terminus.
                 const skip_phosphate_h = !is_nterm_for_bonding and terminal.hasPhosphorusAtom(mdl, res);
 
-                for (plans) |plan| {
-                    if (skip_phosphate_h and terminal.isPhosphateH(plan.h_name)) {
-                        result.n_skipped_inter_residue += 1;
-                        continue;
-                    }
-                    result.tally(try execute.executePlan(mdl, res, @intCast(res_idx), &plan, null, ' ', config.bond_policy.mode));
-                }
+                const ccd_alt_set = collectAltlocs(mdl, res);
+                const ccd_altlocs: []const u8 = if (ccd_alt_set.count == 0)
+                    &[_]u8{' '}
+                else
+                    ccd_alt_set.locs[0..ccd_alt_set.count];
 
-                // 3' terminal nucleotide (CCD path): place HO3' only if CCD
-                // plans did not already include it (avoids duplicate placement).
-                if (is_cterm and terminal.isNucleotideResidue(mdl, res)) {
-                    const ho3_name = padName("HO3'");
-                    const already_in_plans = for (plans) |plan| {
-                        if (std.mem.eql(u8, &plan.h_name, &ho3_name)) break true;
-                    } else false;
-                    if (!already_in_plans) {
-                        const oh = try terminal.place3primeOH(mdl, res, @intCast(res_idx), ' ', config.bond_policy.mode);
-                        result.n_placed += oh.placed;
-                        result.n_skipped_existing += oh.skipped;
-                        result.n_skipped_missing_ref += oh.missing_ref;
+                for (ccd_altlocs) |alt| {
+                    for (plans) |plan| {
+                        if (skip_phosphate_h and terminal.isPhosphateH(plan.h_name)) {
+                            result.n_skipped_inter_residue += 1;
+                            continue;
+                        }
+                        result.tally(try execute.executePlan(mdl, res, @intCast(res_idx), &plan, null, alt, config.bond_policy.mode));
+                    }
+
+                    // 3' terminal nucleotide (CCD path): place HO3' only if CCD
+                    // plans did not already include it (avoids duplicate placement).
+                    if (is_cterm and terminal.isNucleotideResidue(mdl, res)) {
+                        const ho3_name = padName("HO3'");
+                        const already_in_plans = for (plans) |plan| {
+                            if (std.mem.eql(u8, &plan.h_name, &ho3_name)) break true;
+                        } else false;
+                        if (!already_in_plans) {
+                            const oh = try terminal.place3primeOH(mdl, res, @intCast(res_idx), alt, config.bond_policy.mode);
+                            result.n_placed += oh.placed;
+                            result.n_skipped_existing += oh.skipped;
+                            result.n_skipped_missing_ref += oh.missing_ref;
+                        }
                     }
                 }
 
@@ -376,12 +384,28 @@ pub fn addHydrogensWithConfig(
 
                     const existing = try collectAtomNames(mdl.allocator, mdl, res);
                     defer mdl.allocator.free(existing);
+                    const explicit_ir = try collectInterResidueAtomNames(mdl.allocator, mdl, res);
+                    defer mdl.allocator.free(explicit_ir);
 
-                    const plans = try ccd_derive.derivePlans(mdl.allocator, &derived, existing, &.{});
+                    const plans = try ccd_derive.derivePlans(mdl.allocator, &derived, existing, explicit_ir);
                     defer mdl.allocator.free(plans);
 
-                    for (plans) |plan| {
-                        result.tally(try execute.executePlan(mdl, res, @intCast(res_idx), &plan, null, ' ', config.bond_policy.mode));
+                    for (mdl.atoms.items[res.atom_start..res.atom_end]) |*atom| {
+                        if (atom.is_hydrogen) continue;
+                        if (ccd_derive.heavyAtomFlags(&derived, atom.nameRaw(), existing)) |extra| {
+                            atom.flags = element.mergeFlags(atom.flags, extra);
+                        }
+                    }
+
+                    const dist_alt_set = collectAltlocs(mdl, res);
+                    const dist_altlocs: []const u8 = if (dist_alt_set.count == 0)
+                        &[_]u8{' '}
+                    else
+                        dist_alt_set.locs[0..dist_alt_set.count];
+                    for (dist_altlocs) |alt| {
+                        for (plans) |plan| {
+                            result.tally(try execute.executePlan(mdl, res, @intCast(res_idx), &plan, null, alt, config.bond_policy.mode));
+                        }
                     }
 
                     result.n_residues += 1;
@@ -418,16 +442,23 @@ pub fn applyChemistryWithConfig(mdl: *Model, config: PlacementConfig) void {
         // keeps the positive charge flag. The two call sites must stay in sync
         // or else chemistry annotation will drift from placed hydrogen atoms.
         const chain = mdl.chains.items[res.chain_idx];
-        const is_real_nterm = (res_idx == chain.residue_start);
-        const is_break_nterm = res.is_chain_break_before and (res_idx != chain.residue_start);
+        const is_peptide_res = (res.entity_type == .polymer or res.entity_type == .unknown) and
+            (standard.getPlans(comp_id) != null or modified.getPlans(comp_id) != null or
+                (findAtomPos(mdl, res, .{ ' ', 'N', ' ', ' ' }, ' ') != null and
+                    findAtomPos(mdl, res, .{ ' ', 'C', 'A', ' ' }, ' ') != null and
+                    findAtomPos(mdl, res, .{ ' ', 'C', ' ', ' ' }, ' ') != null));
+        const is_real_nterm = is_peptide_res and (res_idx == chain.residue_start);
+        const is_break_nterm = is_peptide_res and res.is_chain_break_before and (res_idx != chain.residue_start);
         const treat_as_nterm = is_real_nterm or
             (is_break_nterm and config.nterm_mode.treatsBreakAsNterm());
         const is_pro = std.mem.eql(u8, comp_id, "PRO");
         const is_positive_nterm = treat_as_nterm and
             config.nterm_mode.placesPositiveCharge(is_pro);
-        const is_cterm = (chain.residue_end > chain.residue_start and res_idx == chain.residue_end - 1) or
-            (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before) or
-            (res.entity_type == .polymer and res_idx + 1 < chain.residue_end and mdl.residues.items[res_idx + 1].entity_type != .polymer);
+        // Only mark C-terminal carboxylate negative on peptide residues (never waters/ligands).
+        const is_cterm = is_peptide_res and
+            ((chain.residue_end > chain.residue_start and res_idx == chain.residue_end - 1) or
+                (res_idx + 1 < n_residues and mdl.residues.items[res_idx + 1].is_chain_break_before) or
+                (res.entity_type == .polymer and res_idx + 1 < chain.residue_end and mdl.residues.items[res_idx + 1].entity_type != .polymer));
 
         const atoms = mdl.atoms.items[res.atom_start..res.atom_end];
         for (atoms) |*atom| {
@@ -494,11 +525,11 @@ fn findAtomName(mdl: *const Model, res: Residue, name: [4]u8, target_altloc: u8)
     return a.nameRaw();
 }
 
-/// Extend inter-residue atom names with implicit peptide bond atoms.
-/// For amino-acid-like residues (having N, CA, C), backbone N participates in
-/// a peptide bond to the previous residue (unless N-terminal), and backbone C
-/// participates in a peptide bond to the next residue (unless C-terminal).
-/// These implicit bonds are not recorded in struct_conn but affect leaving atom logic.
+/// Extend inter-residue atom names with implicit polymer bond atoms:
+/// - Amino-acid-like residues (having N, CA, C): backbone N (non-N-term) and C (non-C-term).
+/// - Nucleotide-like residues (having O3' sugar-phosphate backbone): O3' (non-3'-term) and P (non-5'-term).
+/// These implicit bonds are not recorded in struct_conn but affect leaving atom logic
+/// (e.g., skipping H2 on mid-chain 2MR N and HO3' on mid-chain PSU/OMG O3').
 fn addImplicitPeptideBondAtoms(
     allocator: std.mem.Allocator,
     mdl: *const Model,
@@ -507,22 +538,39 @@ fn addImplicitPeptideBondAtoms(
     is_nterm: bool,
     is_cterm: bool,
 ) ![]const [4]u8 {
-    // Check if residue has backbone atoms (amino-acid-like)
+    // Check if residue has amino-acid or nucleotide backbone atoms
     const has_n = findAtomPos(mdl, res, .{ ' ', 'N', ' ', ' ' }, ' ') != null;
     const has_ca = findAtomPos(mdl, res, .{ ' ', 'C', 'A', ' ' }, ' ') != null;
     const has_c = findAtomPos(mdl, res, .{ ' ', 'C', ' ', ' ' }, ' ') != null;
+    const is_aa = has_n and has_ca and has_c;
+    const is_nuc = terminal.isNucleotideResidue(mdl, res);
 
-    if (!(has_n and has_ca and has_c)) return try allocator.dupe([4]u8, explicit_ir);
+    if (!is_aa and !is_nuc) return try allocator.dupe([4]u8, explicit_ir);
 
     var list = std.ArrayListUnmanaged([4]u8).empty;
     defer list.deinit(allocator);
     try list.appendSlice(allocator, explicit_ir);
 
-    // Non-N-terminal: backbone N has implicit peptide bond to previous C.
-    // Use model atom name format (setName style, not PDB-padded).
-    if (!is_nterm) try list.append(allocator, findAtomName(mdl, res, .{ ' ', 'N', ' ', ' ' }, ' ') orelse .{ 'N', ' ', ' ', ' ' });
-    // Non-C-terminal: backbone C has implicit peptide bond to next N
-    if (!is_cterm) try list.append(allocator, findAtomName(mdl, res, .{ ' ', 'C', ' ', ' ' }, ' ') orelse .{ 'C', ' ', ' ', ' ' });
+    if (is_aa) {
+        // Non-N-terminal: backbone N has implicit peptide bond to previous C.
+        if (!is_nterm) try list.append(allocator, findAtomName(mdl, res, .{ ' ', 'N', ' ', ' ' }, ' ') orelse .{ 'N', ' ', ' ', ' ' });
+        // Non-C-terminal: backbone C has implicit peptide bond to next N.
+        if (!is_cterm) try list.append(allocator, findAtomName(mdl, res, .{ ' ', 'C', ' ', ' ' }, ' ') orelse .{ 'C', ' ', ' ', ' ' });
+    }
+    if (is_nuc) {
+        // Non-3'-terminal: O3' has implicit phosphodiester bond to next residue's P.
+        if (!is_cterm) {
+            if (findAtomName(mdl, res, padName("O3'"), ' ')) |o3_name| {
+                try list.append(allocator, o3_name);
+            }
+        }
+        // Non-5'-terminal: P has implicit phosphodiester bond to previous residue's O3'.
+        if (!is_nterm) {
+            if (findAtomName(mdl, res, .{ ' ', 'P', ' ', ' ' }, ' ')) |p_name| {
+                try list.append(allocator, p_name);
+            }
+        }
+    }
 
     return try allocator.dupe([4]u8, list.items);
 }

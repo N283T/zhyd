@@ -64,10 +64,16 @@ pub fn writeStateReport(
                 try writeAppliedSite(writer, entry.model, @intCast(res_idx), k, entry.overrides orelse overrides, nterm_mode, metals);
             }
             const chain = entry.model.chains.items[res.chain_idx];
-            const is_nterm = res_idx == chain.residue_start or
-                (res.is_chain_break_before and nterm_mode.treatsBreakAsNterm());
-            const is_cterm = res_idx == chain.residue_end - 1 or
-                (res_idx + 1 < entry.model.residues.items.len and entry.model.residues.items[res_idx + 1].is_chain_break_before);
+            // Only emit protein N_TERM / C_TERM on amino-acid polymer residues,
+            // never on waters, non-polymer ligands, or nucleic acids.
+            const is_aa_polymer = (res.entity_type == .polymer or res.entity_type == .unknown) and
+                pka.isStandardAminoAcid(comp);
+            const is_nterm = is_aa_polymer and (res_idx == chain.residue_start or
+                (res.is_chain_break_before and nterm_mode.treatsBreakAsNterm()));
+            const is_cterm = is_aa_polymer and (res_idx == chain.residue_end - 1 or
+                (res_idx + 1 < chain.residue_end and
+                    (entry.model.residues.items[res_idx + 1].is_chain_break_before or
+                        (res.entity_type == .polymer and entry.model.residues.items[res_idx + 1].entity_type != .polymer))));
             if (is_nterm) {
                 if (!first) try writer.writeAll(",\n");
                 first = false;
