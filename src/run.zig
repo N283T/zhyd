@@ -223,7 +223,6 @@ fn processModelShared(
             for (movers) |*m| {
                 if (m.is_fixed) m.applyOrientation(mdl.atoms.items, m.best_orientation);
             }
-            if (!config.quiet) ov.warnUnmatched(mdl, movers);
         }
 
         if (config.dump_movers_path) |dump_path| {

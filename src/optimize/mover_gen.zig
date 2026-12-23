@@ -458,11 +458,6 @@ pub fn generateMovers(
             .flip_amide => {
                 if (no_flip) continue;
 
-                // Deduplicate: one amide flipper per residue
-                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'A', 'M', 'D', ' ' }, .altloc = target_altloc };
-                const gop = try seen_groups.getOrPut(allocator, group_key);
-                if (gop.found_existing) continue;
-
                 const plan = findPlanForH(comp_id, h_name) orelse {
                     log.warn("no plan for flip H '{s}' in {s} (res {d}), skipping", .{ h_name, comp_id, residue_idx });
                     n_skipped += 1;
@@ -491,6 +486,13 @@ pub fn generateMovers(
                     n_skipped += 1;
                     continue;
                 };
+
+                // Deduplicate by the actual heavy-atom altloc so partial-disorder
+                // residues with shared side-chain atoms do not create duplicate movers.
+                const heavy_alt = if (atoms[o_at_idx].altloc != ' ') atoms[o_at_idx].altloc else atoms[n_at_idx].altloc;
+                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'A', 'M', 'D', ' ' }, .altloc = heavy_alt };
+                const gop = try seen_groups.getOrPut(allocator, group_key);
+                if (gop.found_existing) continue;
 
                 // Find the two H atoms for this amide group
                 var h_indices: [2]u32 = undefined;
@@ -527,7 +529,7 @@ pub fn generateMovers(
             },
             .flip_his => {
                 // A user's explicit tautomer pins the ring. A pKa-derived HIP
-                // fixes only the charge: the ring may still flip.
+                // fixes only the charge: the ring may still flip unless --no-flip.
                 var charged = false;
                 if (residue_entry) |entry| {
                     if (entry.state == .his and entry.state.his != .auto) {
@@ -535,12 +537,10 @@ pub fn generateMovers(
                         charged = true;
                     }
                 }
-                if (no_flip) continue;
-
-                // Deduplicate: one His flipper per residue
-                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'H', 'I', 'S', ' ' }, .altloc = target_altloc };
-                const gop = try seen_groups.getOrPut(allocator, group_key);
-                if (gop.found_existing) continue;
+                // Under --no-flip, charged HIP has no remaining degrees of freedom,
+                // while neutral HIS still needs a 2-state (unflipped HIE/HID) mover
+                // so it does not stay doubly protonated.
+                if (no_flip and charged) continue;
 
                 // Find ring heavy atoms by name
                 const nd1_idx = findAtomIdx(atoms, res, residue_idx, "ND1", target_altloc, mdl.original_atom_count) orelse {
@@ -564,9 +564,18 @@ pub fn generateMovers(
                     continue;
                 };
 
+                const heavy_alt = if (atoms[nd1_idx].altloc != ' ') atoms[nd1_idx].altloc else if (atoms[cd2_idx].altloc != ' ') atoms[cd2_idx].altloc else if (atoms[ce1_idx].altloc != ' ') atoms[ce1_idx].altloc else atoms[ne2_idx].altloc;
+                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'H', 'I', 'S', ' ' }, .altloc = heavy_alt };
+                const gop = try seen_groups.getOrPut(allocator, group_key);
+                if (gop.found_existing) continue;
+
+                const cg_idx = findAtomIdx(atoms, res, residue_idx, "CG", target_altloc, mdl.original_atom_count);
+
                 // H atoms are optional
                 const hd1_idx = findAtomIdx(atoms, res, residue_idx, "HD1", target_altloc, mdl.original_atom_count);
                 const he2_idx = findAtomIdx(atoms, res, residue_idx, "HE2", target_altloc, mdl.original_atom_count);
+                const hd2_idx = findAtomIdx(atoms, res, residue_idx, "HD2", target_altloc, mdl.original_atom_count);
+                const he1_idx = findAtomIdx(atoms, res, residue_idx, "HE1", target_altloc, mdl.original_atom_count);
                 if (charged and (hd1_idx == null or he2_idx == null)) {
                     log.warn("HIP flip needs both HD1 and HE2 (res {d}), skipping", .{residue_idx});
                     n_skipped += 1;
@@ -580,19 +589,19 @@ pub fn generateMovers(
                     cd2_idx,
                     ce1_idx,
                     ne2_idx,
+                    cg_idx,
                     hd1_idx,
                     he2_idx,
+                    hd2_idx,
+                    he1_idx,
                     residue_idx,
                     mode,
                     charged,
+                    !no_flip,
                 );
                 try movers.append(allocator, m);
             },
             .flip_carboxyl => {
-                // One mover per residue and altloc, built from either H.
-                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'C', 'O', 'O', 'H' }, .altloc = target_altloc };
-                const gop = try seen_groups.getOrPut(allocator, group_key);
-                if (gop.found_existing) continue;
                 const names: [5][]const u8 = if (std.mem.eql(u8, comp_id, "ASP"))
                     .{ "OD1", "OD2", "CG", "HD1", "HD2" }
                 else if (std.mem.eql(u8, comp_id, "GLU"))
@@ -612,6 +621,11 @@ pub fn generateMovers(
                     n_skipped += 1;
                     continue;
                 }
+                const heavy_alt = if (atoms[carboxyl_idx[0]].altloc != ' ') atoms[carboxyl_idx[0]].altloc else atoms[carboxyl_idx[1]].altloc;
+                const group_key = GroupKey{ .residue_idx = residue_idx, .center_name = .{ 'C', 'O', 'O', 'H' }, .altloc = heavy_alt };
+                const gop = try seen_groups.getOrPut(allocator, group_key);
+                if (gop.found_existing) continue;
+
                 const m = try flipper.createCarboxylFlipper(allocator, atoms, carboxyl_idx[0], carboxyl_idx[1], carboxyl_idx[2], carboxyl_idx[3], carboxyl_idx[4], residue_idx, mode);
                 try movers.append(allocator, m);
             },

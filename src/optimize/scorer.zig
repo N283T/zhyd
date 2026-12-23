@@ -150,13 +150,24 @@ fn erf(x: f32) f32 {
 /// the score a sum over atom pairs, which exact clique search relies on.
 pub fn pairDotScore(d: f32, ra: f32, rb: f32, hb_cut: ?f32, b_is_dummy: bool, params: ScoringParams) f32 {
     const p = params.probe_radius;
-    if (d <= 1e-4) return 0;
+    if (d <= 1e-4) {
+        if (b_is_dummy and hb_cut == null) return 0;
+        const r_small = @min(ra, rb);
+        const r_large = @max(ra, rb);
+        return 4.0 * std.math.pi * r_small * r_small * dotScore(r_small - r_large, hb_cut, params);
+    }
     const rp = ra + p;
     const rbp = rb + p;
     if (d >= rp + rbp) return 0;
     // Dots with u above u_min have their probe within rb + p of the neighbor.
     const u_min = @max(-1.0, (rp * rp + d * d - rbp * rbp) / (2 * rp * d));
-    if (u_min >= 1.0) return 0;
+    if (u_min >= 1.0) {
+        // Since d < rp + rbp, u_min >= 1 occurs only when rp - d >= rbp (d <= ra - rb),
+        // i.e. smaller atom b is completely engulfed inside larger atom a. Score from
+        // b's engulfed surface so severe overlaps never drop to zero penalty.
+        if (b_is_dummy and hb_cut == null) return 0;
+        return pairDotScore(d, rb, ra, hb_cut, false, params);
+    }
     const g_lo = @abs(d - ra) - rb;
     const g_hi = @sqrt(@max(0.0, ra * ra + d * d - 2 * ra * d * u_min)) - rb;
 
@@ -164,7 +175,8 @@ pub fn pairDotScore(d: f32, ra: f32, rb: f32, hb_cut: ?f32, b_is_dummy: bool, pa
     // Contact (g > 0). A dummy neighbor only counts as an H-bond partner.
     if (g_hi > 0 and !(b_is_dummy and hb_cut == null)) {
         const lo = @max(g_lo, 0.0);
-        integral += gaussianPiece(g_hi, rb, params.gap_scale) - gaussianPiece(lo, rb, params.gap_scale);
+        const g_lo_val = if (lo == 0.0) -0.5 * params.gap_scale * params.gap_scale else gaussianPiece(lo, rb, params.gap_scale);
+        integral += gaussianPiece(g_hi, rb, params.gap_scale) - g_lo_val;
     }
     // Overlap (g < 0).
     if (g_lo < 0) {
@@ -292,4 +304,12 @@ test "hbCutoff requires complementary charges" {
     try testing.expectEqual(@as(?f32, params.min_charged_hb_gap), hbCutoff(.{ .donor = true, .positive = true }, .{ .acceptor = true, .negative = true }, params));
     try testing.expectEqual(@as(?f32, null), hbCutoff(.{ .donor = true, .positive = true }, .{ .acceptor = true, .positive = true }, params));
     try testing.expectEqual(@as(?f32, null), hbCutoff(.{ .donor = true }, .{ .donor = true }, params));
+}
+
+test "pairDotScore penalizes coincident and engulfed severe clashes" {
+    const params = ScoringParams{};
+    // Coincident atoms (d = 0) must incur a strong negative clash, never 0.
+    try testing.expect(pairDotScore(0.0, 1.75, 1.05, null, false, params) < -10.0);
+    // Engulfed smaller atom (d = 0.5 <= ra - rb = 0.70) must also incur a strong negative clash.
+    try testing.expect(pairDotScore(0.5, 1.75, 1.05, null, false, params) < -10.0);
 }

@@ -123,11 +123,12 @@ fn placeCarboxylHydrogen(
     const o_pos = protonated_o.pos;
     const partner_o_pos = findAtomPos(mdl, res, padName(partner_o_name), target_altloc) orelse return .missing_ref;
     const carbon_pos = findAtomPos(mdl, res, padName(carbon_name), target_altloc) orelse return .missing_ref;
-    const h_pos = geometry.placeHXR2Planar(
+    const h_pos = geometry.placeH3XR(
         o_pos.cast(f64),
         carbon_pos.cast(f64),
         partner_o_pos.cast(f64),
         bond_policy.adjustedBondLength(mode, 0.97, protonated_o.element_type, .Hpol),
+        109.5,
         0.0,
     );
     try appendHydrogenNamed(mdl, h_pos.cast(f32), h_name, .Hpol, hint, res_idx, meta);

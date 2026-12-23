@@ -24,6 +24,8 @@ pub const ScoreContext = struct {
     static_radii: []f32,
     /// AtomFlags for static atoms (parallel to static_positions).
     static_flags: []element.AtomFlags,
+    /// Altloc for static atoms (parallel to static_positions).
+    static_altlocs: []u8,
     /// Mean position of each mover's atoms across all its orientations.
     mover_centroids: []math_mod.Vec3(f32),
     /// Bounding radius of each mover: max distance from centroid to any orientation position.
@@ -33,6 +35,8 @@ pub const ScoreContext = struct {
     /// Length equals the total number of atoms in the model.
     /// VDW radii are immutable after placement, so this cache is always valid.
     mover_atom_radii: []f32,
+    /// Altloc for mover-controlled atoms, indexed directly by atom index.
+    mover_atom_altlocs: []u8,
     /// Movers that pass the centroid early-exit test against each mover, in
     /// ascending index order: `mover_neighbors[mover_neighbor_offsets[i]..mover_neighbor_offsets[i + 1]]`.
     /// Precomputed so that scoring a mover does not scan every mover in the model.
@@ -51,9 +55,11 @@ pub const ScoreContext = struct {
         allocator.free(self.static_atom_indices);
         allocator.free(self.static_radii);
         allocator.free(self.static_flags);
+        allocator.free(self.static_altlocs);
         allocator.free(self.mover_centroids);
         allocator.free(self.mover_radii);
         allocator.free(self.mover_atom_radii);
+        allocator.free(self.mover_atom_altlocs);
         allocator.free(self.mover_neighbor_offsets);
         allocator.free(self.mover_neighbors);
         self.exclusions.deinit(allocator);
@@ -75,6 +81,7 @@ pub fn buildScoreContext(
     @memset(moved_atoms, false);
     for (movers) |m| {
         for (m.atom_indices) |ai| {
+            if (ai == Mover.ABSENT_IDX) continue;
             // Debug-only: verify mover atom indices are disjoint across movers.
             if (std.debug.runtime_safety and moved_atoms[ai]) {
                 std.debug.panic("mover atom index {d} appears in multiple movers", .{ai});
@@ -96,6 +103,8 @@ pub fn buildScoreContext(
     errdefer allocator.free(static_radii);
     const static_flags = try allocator.alloc(element.AtomFlags, static_count);
     errdefer allocator.free(static_flags);
+    const static_altlocs = try allocator.alloc(u8, static_count);
+    errdefer allocator.free(static_altlocs);
 
     var out_i: usize = 0;
     for (atoms, 0..) |a, i| {
@@ -104,19 +113,20 @@ pub fn buildScoreContext(
         static_atom_indices[out_i] = @intCast(i);
         static_radii[out_i] = a.vdw_radius;
         static_flags[out_i] = a.flags;
+        static_altlocs[out_i] = a.altloc;
         out_i += 1;
     }
 
-    // Build SoA VDW radii cache for mover-controlled atoms.
-    // Positions are not cached here because they change as orientations are applied.
-    // Flags are not cached because flip movers (His) update them per orientation.
-    // VDW radii are immutable after placement, so this cache is always valid and
-    // reduces cache pressure in the mover-vs-mover scoring loop.
+    // Build SoA VDW radii and altloc caches for mover-controlled atoms.
     const mover_atom_radii = try allocator.alloc(f32, atoms.len);
     errdefer allocator.free(mover_atom_radii);
+    const mover_atom_altlocs = try allocator.alloc(u8, atoms.len);
+    errdefer allocator.free(mover_atom_altlocs);
     for (movers) |m| {
         for (m.atom_indices) |ai| {
+            if (ai == Mover.ABSENT_IDX) continue;
             mover_atom_radii[ai] = atoms[ai].vdw_radius;
+            mover_atom_altlocs[ai] = atoms[ai].altloc;
         }
     }
 
@@ -182,14 +192,17 @@ pub fn buildScoreContext(
         .static_atom_indices = static_atom_indices,
         .static_radii = static_radii,
         .static_flags = static_flags,
+        .static_altlocs = static_altlocs,
         .mover_centroids = mover_centroids,
         .mover_radii = mover_radii,
         .mover_atom_radii = mover_atom_radii,
+        .mover_atom_altlocs = mover_atom_altlocs,
     };
 }
 
 /// Search radius around each mover atom used by mover scoring, in Angstrom.
-const score_search_radius: f32 = 5.0;
+/// Covers large ions (e.g. Car 1.75 + Cs 3.01 + 0.50 = 5.26 A).
+const score_search_radius: f32 = 5.5;
 
 /// Movers whose bounding radius is above this are paired against every mover
 /// instead of through the sweep. Absent H positions are left out of the radius,
@@ -306,7 +319,7 @@ pub fn scorePairSoA(
 ) f32 {
     const diff = pos_a.sub(pos_b);
     const dist2 = diff.dot(diff);
-    const reach = radius_a + radius_b + contact_margin;
+    const reach = radius_a + radius_b + 2.0 * scoring_params.probe_radius;
     if (dist2 >= reach * reach) return 0.0;
     var params = scoring_params;
     params.gap_scale = gap_scale;
@@ -331,6 +344,7 @@ pub fn scoreMoverWithPositions(
     m: *const Mover,
     mover_idx: u32,
     positions_override: []const math_mod.Vec3(f32),
+    flags_override: ?[]const element.AtomFlags,
     movers: []const Mover,
     model: *const Model,
     scoring_params: scorer_mod.ScoringParams,
@@ -339,7 +353,7 @@ pub fn scoreMoverWithPositions(
     allocator: Allocator,
     scratch: *std.ArrayListUnmanaged(u32),
 ) f32 {
-    return scoreMoverExcluding(m, mover_idx, positions_override, movers, model, scoring_params, gap_scale, score_ctx, allocator, scratch, null);
+    return scoreMoverExcluding(m, mover_idx, positions_override, flags_override, movers, model, scoring_params, gap_scale, score_ctx, allocator, scratch, null);
 }
 
 /// Like `scoreMoverWithPositions`, but skips every other mover whose entry in
@@ -349,6 +363,7 @@ pub fn scoreMoverExcluding(
     m: *const Mover,
     mover_idx: u32,
     positions_override: []const math_mod.Vec3(f32),
+    flags_override: ?[]const element.AtomFlags,
     movers: []const Mover,
     model: *const Model,
     scoring_params: scorer_mod.ScoringParams,
@@ -363,13 +378,13 @@ pub fn scoreMoverExcluding(
     const search_radius = score_search_radius;
 
     for (m.atom_indices, 0..) |ai, j| {
-        // Use the override position for this mover's atom instead of atoms[ai].pos.
-        // Read radius from the SoA cache (immutable). Read flags from atoms[ai] because
-        // applyOrientation may have updated them (e.g. His flip changes donor/acceptor state).
+        if (ai == Mover.ABSENT_IDX) continue;
+        // Use the override position (and flags when provided) for this mover's atom.
         const a_pos = positions_override[j];
         if (mover_mod.isAbsentPos(a_pos)) continue;
         const a_radius = score_ctx.mover_atom_radii[ai];
-        const a_flags = atoms[ai].flags;
+        const a_altloc = score_ctx.mover_atom_altlocs[ai];
+        const a_flags = if (flags_override) |fo| fo[j] else atoms[ai].flags;
 
         // Static atoms: use spatial index when available, else brute-force scan.
         // Use SoA arrays (static_radii/static_flags) to avoid loading full Atom structs.
@@ -380,6 +395,7 @@ pub fn scoreMoverExcluding(
                 return -std.math.inf(f32);
             };
             for (scratch.items) |static_idx| {
+                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.static_altlocs[static_idx])) continue;
                 if (score_ctx.exclusions.excludes(ai, score_ctx.static_atom_indices[static_idx])) continue;
                 total += scorePairSoA(
                     a_pos,
@@ -395,6 +411,7 @@ pub fn scoreMoverExcluding(
         } else {
             // Fallback: pairwise scan of all static atoms (no CellList available).
             for (0..score_ctx.static_atom_indices.len) |static_idx| {
+                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.static_altlocs[static_idx])) continue;
                 if (score_ctx.exclusions.excludes(ai, score_ctx.static_atom_indices[static_idx])) continue;
                 total += scorePairSoA(
                     a_pos,
@@ -410,16 +427,12 @@ pub fn scoreMoverExcluding(
         }
 
         // Mover-controlled atoms: score directly with current coordinates.
-        // Only movers that pass the centroid early-exit test (their bounding
-        // spheres can reach this mover's scoring range) are in the neighbor list.
-        // Radii come from the SoA cache (immutable). Positions and flags are read
-        // from model.atoms because flip movers (His) may update flags per orientation.
         for (score_ctx.neighborsOf(mover_idx)) |other_idx| {
             if (skip_movers) |skip| if (skip[other_idx]) continue;
             for (movers[other_idx].atom_indices) |oi| {
-                if (oi == ai) continue;
+                if (oi == Mover.ABSENT_IDX or oi == ai) continue;
+                if (!mover_mod.altlocCompatible(a_altloc, score_ctx.mover_atom_altlocs[oi])) continue;
                 if (mover_mod.isAbsentPos(atoms[oi].pos)) continue;
-                if (isMoverAtom(m, oi)) continue;
                 if (score_ctx.exclusions.excludes(ai, oi)) continue;
                 total += scorePairSoA(
                     a_pos,
@@ -443,6 +456,50 @@ pub fn moversMayInteract(score_ctx: *const ScoreContext, a: u32, b: u32) bool {
     return mayInteract(score_ctx.mover_centroids, score_ctx.mover_radii, a, b);
 }
 
+/// Score mover `a`'s atoms in orientation `oa` against mover `b`'s atoms in
+/// orientation `ob` without mutating `atoms`. Safe for parallel clique table builds.
+pub fn scoreMoverPairOrientations(
+    a: *const Mover,
+    oa: u16,
+    b: *const Mover,
+    ob: u16,
+    atoms: []const Atom,
+    scoring_params: scorer_mod.ScoringParams,
+    gap_scale: f32,
+    score_ctx: *const ScoreContext,
+) f32 {
+    var total: f32 = 0;
+    const orient_a = a.orientations[oa];
+    const orient_b = b.orientations[ob];
+    for (a.atom_indices, 0..) |ai, ja| {
+        if (ai == Mover.ABSENT_IDX) continue;
+        const a_pos = orient_a.positions[ja];
+        if (mover_mod.isAbsentPos(a_pos)) continue;
+        const a_radius = score_ctx.mover_atom_radii[ai];
+        const a_altloc = score_ctx.mover_atom_altlocs[ai];
+        const a_flags = if (orient_a.flags) |fo| fo[ja] else atoms[ai].flags;
+        for (b.atom_indices, 0..) |oi, jb| {
+            if (oi == Mover.ABSENT_IDX or oi == ai) continue;
+            if (!mover_mod.altlocCompatible(a_altloc, score_ctx.mover_atom_altlocs[oi])) continue;
+            const b_pos = orient_b.positions[jb];
+            if (mover_mod.isAbsentPos(b_pos)) continue;
+            if (score_ctx.exclusions.excludes(ai, oi)) continue;
+            const b_flags = if (orient_b.flags) |fo| fo[jb] else atoms[oi].flags;
+            total += scorePairSoA(
+                a_pos,
+                a_radius,
+                a_flags,
+                b_pos,
+                score_ctx.mover_atom_radii[oi],
+                b_flags,
+                scoring_params,
+                gap_scale,
+            );
+        }
+    }
+    return total;
+}
+
 /// Score mover `a`'s atoms against mover `b`'s atoms at their current
 /// positions and flags in `atoms`. This is the term that `scoreMoverExcluding`
 /// adds for `b` when scoring `a`; it is not symmetric, because H-bond
@@ -457,14 +514,16 @@ pub fn scoreMoverPair(
 ) f32 {
     var total: f32 = 0;
     for (a.atom_indices) |ai| {
+        if (ai == Mover.ABSENT_IDX) continue;
         const a_pos = atoms[ai].pos;
         if (mover_mod.isAbsentPos(a_pos)) continue;
         const a_radius = score_ctx.mover_atom_radii[ai];
+        const a_altloc = score_ctx.mover_atom_altlocs[ai];
         const a_flags = atoms[ai].flags;
         for (b.atom_indices) |oi| {
-            if (oi == ai) continue;
+            if (oi == Mover.ABSENT_IDX or oi == ai) continue;
+            if (!mover_mod.altlocCompatible(a_altloc, score_ctx.mover_atom_altlocs[oi])) continue;
             if (mover_mod.isAbsentPos(atoms[oi].pos)) continue;
-            if (isMoverAtom(a, oi)) continue;
             if (score_ctx.exclusions.excludes(ai, oi)) continue;
             total += scorePairSoA(
                 a_pos,
@@ -500,10 +559,6 @@ pub fn scoreMover(
         m,
         mover_idx,
         blk: {
-            // Build a slice of current positions from model.atoms for this mover.
-            // This is a small, bounded allocation on the stack (up to ~16 atoms per mover).
-            // NOTE: pos_buf lives on this call frame; the slice is only valid for this
-            // synchronous call — do NOT pass it to a spawned thread.
             var pos_buf: [64]math_mod.Vec3(f32) = undefined;
             const n = m.atom_indices.len;
             if (n > pos_buf.len) {
@@ -511,10 +566,11 @@ pub fn scoreMover(
                 return -std.math.inf(f32);
             }
             for (m.atom_indices, 0..) |ai, i| {
-                pos_buf[i] = model.atoms.items[ai].pos;
+                pos_buf[i] = if (ai == Mover.ABSENT_IDX) Mover.ABSENT_H_POS else model.atoms.items[ai].pos;
             }
             break :blk pos_buf[0..n];
         },
+        null,
         movers,
         model,
         scoring_params,

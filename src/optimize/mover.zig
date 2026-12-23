@@ -110,7 +110,13 @@ pub fn isAbsentH(atom: Atom) bool {
 /// different movers share this position, so scoring and the interaction graph
 /// must skip them or they bump into each other.
 pub fn isAbsentPos(pos: Vec3(f32)) bool {
-    return pos.x > 1.0e8 and pos.y > 1.0e8 and pos.z > 1.0e8;
+    return std.math.isFinite(pos.x) and std.math.isFinite(pos.y) and std.math.isFinite(pos.z) and
+        pos.x > 1.0e8 and pos.y > 1.0e8 and pos.z > 1.0e8;
+}
+
+/// Whether two alternate-conformation labels can coexist in the same conformer.
+pub fn altlocCompatible(a: u8, b: u8) bool {
+    return a == ' ' or b == ' ' or a == b;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

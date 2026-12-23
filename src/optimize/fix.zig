@@ -66,7 +66,7 @@ pub const FixOverrides = struct {
                 const res = mdl.residues.items[m.residue_idx];
                 if (!std.mem.eql(u8, entry.compIdSlice(), res.compIdSlice())) continue;
                 const target = moverTargetName(mdl, m);
-                if (std.mem.eql(u8, target, entry.target)) {
+                if (std.ascii.eqlIgnoreCase(target, entry.target)) {
                     matched = true;
                     break;
                 }
@@ -175,27 +175,30 @@ pub fn applyFixes(overrides: *const FixOverrides, mdl: *const Model, movers: []M
 
     for (movers) |*m| {
         const res = mdl.residues.items[m.residue_idx];
+        var applied = false;
         var i = overrides.entries.len;
         while (i > 0) {
             i -= 1;
             const entry = &overrides.entries[i];
             if (!entry.selector.matches(mdl, m)) continue;
             if (!std.mem.eql(u8, entry.compIdSlice(), res.compIdSlice())) continue;
-            if (!std.mem.eql(u8, moverTargetName(mdl, m), entry.target)) continue;
+            if (!std.ascii.eqlIgnoreCase(moverTargetName(mdl, m), entry.target)) continue;
             matched[i] = true;
-            if (entryOrientation(m, entry.value)) |idx| {
-                m.lockToOrientation(idx);
-            } else {
-                std.log.warn("fix override for {s}:{d} {s} {s}: value is not valid for this mover (has {d} orientations)", .{
-                    entry.selector.chain_id,
-                    entry.selector.auth_seq_id,
-                    entry.compIdSlice(),
-                    entry.target,
-                    m.nOrientations(),
-                });
-                return error.InvalidFixOverride;
+            if (!applied) {
+                applied = true;
+                if (entryOrientation(m, entry.value)) |idx| {
+                    m.lockToOrientation(idx);
+                } else {
+                    std.log.warn("fix override for {s}:{d} {s} {s}: value is not valid for this mover (has {d} orientations)", .{
+                        entry.selector.chain_id,
+                        entry.selector.auth_seq_id,
+                        entry.compIdSlice(),
+                        entry.target,
+                        m.nOrientations(),
+                    });
+                    return error.InvalidFixOverride;
+                }
             }
-            break;
         }
     }
 
@@ -229,10 +232,22 @@ pub fn dumpMovers(writer: anytype, mdl: *const Model, movers: []const Mover) !vo
 fn dumpStates(writer: anytype, m: *const Mover) !void {
     switch (m.kind) {
         .amide_flip => try writer.writeAll("ORIGINAL|FLIP"),
-        // HIP (2 orientations) falls through to indices: 0 original, 1 flipped.
-        .his_flip => if (m.nOrientations() == 4) try writer.writeAll("HIE|HID|HIE_FLIP|HID_FLIP") else try writer.writeAll("0|1"),
+        .his_flip => if (m.nOrientations() == 4)
+            try writer.writeAll("HIE|HID|HIE_FLIP|HID_FLIP")
+        else if (isChargedHisMover(m))
+            try writer.writeAll("0|1")
+        else
+            try writer.writeAll("HIE|HID"),
         else => try writer.print("0..{d}", .{m.nOrientations() - 1}),
     }
+}
+
+fn isChargedHisMover(m: *const Mover) bool {
+    if (m.orientations.len == 0) return false;
+    if (m.orientations[0].flags) |flags| {
+        if (flags.len > 0 and flags[0].positive) return true;
+    }
+    return false;
 }
 
 pub fn moverTargetName(mdl: *const Model, m: *const Mover) []const u8 {
@@ -258,13 +273,16 @@ fn entryOrientation(m: *const Mover, value: Value) ?u16 {
             else => null,
         },
         .his => |his| switch (m.kind) {
-            // Tautomer names apply to the neutral 4-orientation mover only.
-            .his_flip => if (m.nOrientations() != 4) null else switch (his) {
+            .his_flip => if (m.nOrientations() == 4) switch (his) {
                 .hie => 0,
                 .hid => 1,
                 .hie_flip => 2,
                 .hid_flip => 3,
-            },
+            } else if (!isChargedHisMover(m)) switch (his) {
+                .hie => 0,
+                .hid => 1,
+                .hie_flip, .hid_flip => null,
+            } else null,
             else => null,
         },
     };
@@ -299,7 +317,8 @@ fn parseValue(target_tok: []const u8, value_tok: []const u8) !Value {
         if (std.ascii.eqlIgnoreCase(value_tok, "HID")) return .{ .his = .hid };
         if (std.ascii.eqlIgnoreCase(value_tok, "HIE_FLIP")) return .{ .his = .hie_flip };
         if (std.ascii.eqlIgnoreCase(value_tok, "HID_FLIP")) return .{ .his = .hid_flip };
-        return error.InvalidFixOverride;
+        const idx = std.fmt.parseInt(u16, value_tok, 10) catch return error.InvalidFixOverride;
+        return .{ .orientation = idx };
     }
     const idx = std.fmt.parseInt(u16, value_tok, 10) catch return error.InvalidFixOverride;
     return .{ .orientation = idx };
@@ -322,6 +341,18 @@ test "parse fix override file" {
     try testing.expectEqualStrings("amide", overrides.entries[0].target);
     try testing.expect(overrides.entries[0].value == .amide);
     try testing.expectEqual(@as(u16, 6), overrides.entries[2].value.orientation);
+}
+
+test "parse fix override accepts HIP numeric indices and case-insensitive target" {
+    var overrides = try parseString(testing.allocator,
+        \\A:1 HIS his 1
+        \\A:2 HIS HIS HID
+    );
+    defer overrides.deinit();
+
+    try testing.expectEqual(@as(usize, 2), overrides.entries.len);
+    try testing.expectEqual(@as(u16, 1), overrides.entries[0].value.orientation);
+    try testing.expect(overrides.entries[1].value == .his);
 }
 
 test "parser rejects invalid input" {

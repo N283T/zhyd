@@ -157,10 +157,10 @@ fn optimizeSingleton(
 
     for (0..m.nOrientations()) |oi| {
         const idx: u16 = @intCast(oi);
-        // Score using the orientation's positions directly — do NOT call applyOrientation,
+        // Score using the orientation's positions and flags directly — do NOT call applyOrientation,
         // which would write to model.atoms and race with concurrent threads reading it.
-        const orient_positions = m.orientations[idx].positions;
-        const score = scoreMoverWithPositions(m, mover_idx, orient_positions, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - m.orientationPenalty(idx);
+        const orient = m.orientations[idx];
+        const score = scoreMoverWithPositions(m, mover_idx, orient.positions, orient.flags, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - m.orientationPenalty(idx);
         if (score > best_score) {
             best_score = score;
             best_idx = idx;
@@ -204,13 +204,13 @@ fn fineSearchMover(
 
     // Score current coarse best using the orientation's stored positions — do NOT read
     // atoms[ai].pos because another thread may be writing it concurrently during fine search.
-    const coarse_positions = m.orientations[m.best_orientation].positions;
-    var best_score = scoreMoverWithPositions(m, mover_idx, coarse_positions, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - m.orientationPenalty(m.best_orientation);
+    const coarse_orient = m.orientations[m.best_orientation];
+    var best_score = scoreMoverWithPositions(m, mover_idx, coarse_orient.positions, coarse_orient.flags, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - m.orientationPenalty(m.best_orientation);
 
     // Score fine orientations using their positions directly (no writes to model.atoms).
     var best_fine: ?usize = null;
     for (fine, 0..) |orient, fi| {
-        const score = scoreMoverWithPositions(m, mover_idx, orient.positions, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - orient.penalty;
+        const score = scoreMoverWithPositions(m, mover_idx, orient.positions, orient.flags, movers, model, config.scoring_params, config.scoring_params.gap_scale, score_ctx, allocator, scratch) - orient.penalty;
         if (score > best_score) {
             best_score = score;
             best_fine = fi;
@@ -281,11 +281,6 @@ fn buildCliqueTables(
     @memset(in_clique, false);
     for (clq) |mi| in_clique[mi] = true;
 
-    var max_atoms: usize = 0;
-    for (clq) |mi| max_atoms = @max(max_atoms, movers[mi].atom_indices.len);
-    const pos_buf = try allocator.alloc(Vec3(f32), max_atoms);
-    defer allocator.free(pos_buf);
-
     const unary_offsets = try allocator.alloc(usize, n + 1);
     errdefer allocator.free(unary_offsets);
     unary_offsets[0] = 0;
@@ -296,10 +291,8 @@ fn buildCliqueTables(
         const m = &movers[mi];
         for (0..n_cand[i]) |c| {
             const o = candidateOrientation(m, @intCast(c));
-            m.applyOrientation(atoms, o);
-            const positions = pos_buf[0..m.atom_indices.len];
-            for (m.atom_indices, 0..) |ai, j| positions[j] = atoms[ai].pos;
-            const sc = scoring_mod.scoreMoverExcluding(m, mi, positions, movers, model, params, gap_scale, score_ctx, allocator, scratch, in_clique);
+            const orient = m.orientations[o];
+            const sc = scoring_mod.scoreMoverExcluding(m, mi, orient.positions, orient.flags, movers, model, params, gap_scale, score_ctx, allocator, scratch, in_clique);
             unary[unary_offsets[i] + c] = sc - m.orientationPenalty(o);
         }
     }
@@ -320,12 +313,12 @@ fn buildCliqueTables(
         const a = &movers[clq[p.i]];
         const b = &movers[clq[p.j]];
         for (0..n_cand[p.i]) |ca| {
-            a.applyOrientation(atoms, candidateOrientation(a, @intCast(ca)));
+            const oa = candidateOrientation(a, @intCast(ca));
             for (0..n_cand[p.j]) |cb| {
-                b.applyOrientation(atoms, candidateOrientation(b, @intCast(cb)));
+                const ob = candidateOrientation(b, @intCast(cb));
                 pair_table[p.offset + ca * n_cand[p.j] + cb] =
-                    scoring_mod.scoreMoverPair(a, b, atoms, params, gap_scale, score_ctx) +
-                    scoring_mod.scoreMoverPair(b, a, atoms, params, gap_scale, score_ctx);
+                    scoring_mod.scoreMoverPairOrientations(a, oa, b, ob, atoms, params, gap_scale, score_ctx) +
+                    scoring_mod.scoreMoverPairOrientations(b, ob, a, oa, atoms, params, gap_scale, score_ctx);
             }
         }
     }
@@ -486,7 +479,7 @@ fn optimizeIterativeGreedy(
     allocator: Allocator,
     scratch: *std.ArrayListUnmanaged(u32),
 ) void {
-    const max_iterations: u32 = 3;
+    const max_iterations: u32 = 10;
     var iteration: u32 = 0;
 
     while (iteration < max_iterations) : (iteration += 1) {
